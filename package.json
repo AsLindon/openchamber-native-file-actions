@@ -1,6 +1,6 @@
 {
   "name": "openchamber-native-file-actions",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -12,6 +12,12 @@
     "name": "Native File Actions",
     "icon": "folder-open",
     "contributes": {
+      "panel": {
+        "entry": "panel/index.html"
+      },
+      "capabilities": [
+        "sessions"
+      ],
       "background": {
         "entry": "background/index.html"
       },
@@ -42,8 +48,8 @@
             {
               "id": "allowed-projects",
               "type": "text",
-              "label": "Project folders",
-              "description": "Folder paths this extension may act in, separated by colons (:). For example: /Users/you/Projects:/Volumes/Work. Leave empty to refuse every action."
+              "label": "Additional folder paths (optional)",
+              "description": "Prefer the Native File Actions panel for picking projects or folders. Extra manual folder paths, separated by colons (:), are still accepted here. For example: /Users/you/Projects:/Volumes/Work."
             }
           ]
         }
@@ -53,16 +59,17 @@
         "runtime": "host",
         "permissions": {
           "exec": [
-            "open"
+            "open",
+            "osascript"
           ]
         }
       }
     }
   },
-  "description": "Open project files in their default macOS app, import calendar/contact/mail files, or reveal files in Finder from OpenChamber Web.",
+  "description": "Open project files in their default macOS app, import calendar/contact/mail files, reveal files in Finder, and pick allowed project folders from a sidebar panel.",
   "license": "MIT",
   "scripts": {
-    "test": "node --test",
-    "pack": "zip -X -q native-file-actions.zip package.json background/index.html background/main.js service/main.js README.md LICENSE"
+    "test": "node --check panel/main.js && node --test",
+    "pack": "zip -X -q native-file-actions.zip package.json panel/index.html panel/main.js background/index.html background/main.js service/main.js README.md LICENSE"
   }
 }

@@ -4,7 +4,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const launch = promisify(execFile);
@@ -15,6 +15,8 @@ export const SETTINGS_KEY = "allowed-projects";
 
 const SERVICE_HOST_PATH = "/service/call";
 const SETTINGS_TIMEOUT_MS = 5_000;
+const CHOOSE_FOLDER_TIMEOUT_MS = 5 * 60_000;
+const JOB_TTL_MS = 10 * 60_000;
 const ACTIONS = new Set(["open-default", "import-default", "reveal-finder"]);
 
 // These files can add entries to Calendar, Contacts or Mail rather than simply previewing them.
@@ -88,7 +90,7 @@ export async function plan(body, { allowedProjects = [] } = {}) {
   }
   if (!Array.isArray(allowedProjects) || allowedProjects.length === 0) {
     throw new Error(
-      "No allowed project folders are set. Add them in Settings → Extensions → Native File Actions, separated by colons (:)."
+      "No allowed project folders are set. Open the Native File Actions panel from the sidebar or add folders in Settings → Extensions → Native File Actions."
     );
   }
 
@@ -101,12 +103,12 @@ export async function plan(body, { allowedProjects = [] } = {}) {
     .map((entry) => path.resolve(entry));
   if (allowedRoots.length === 0) {
     throw new Error(
-      "No allowed project folders are set. Add them in Settings → Extensions → Native File Actions, separated by colons (:)."
+      "No allowed project folders are set. Open the Native File Actions panel from the sidebar or add folders in Settings → Extensions → Native File Actions."
     );
   }
   if (!allowedRoots.some((allowed) => within(allowed, root))) {
     throw new Error(
-      "This project folder is not in the extension's allowed project folders. Update them in Settings → Extensions → Native File Actions."
+      "This project folder is not in the extension's allowed project folders. Allow it in the Native File Actions panel."
     );
   }
 
@@ -209,11 +211,19 @@ async function readHostSettings() {
   }
 }
 
-function defaultAuditLogPath() {
-  const dataDir =
+function defaultDataDir() {
+  return (
     process.env.OPENCHAMBER_SERVICE_DATA_DIR ||
-    path.join(os.homedir(), ".openchamber-native-file-actions");
-  return path.join(dataDir, "audit.jsonl");
+    path.join(os.homedir(), ".openchamber-native-file-actions")
+  );
+}
+
+function defaultAuditLogPath() {
+  return path.join(defaultDataDir(), "audit.jsonl");
+}
+
+function defaultConfigPath() {
+  return path.join(defaultDataDir(), "allowed-projects.json");
 }
 
 function launchErrorMessage(error) {
@@ -223,16 +233,91 @@ function launchErrorMessage(error) {
   return "Could not open the file with its default app. Use Reveal in Finder to locate it.";
 }
 
+function optionalMetadata(value, key, max) {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || value.length > max) throw new Error(`Invalid project ${key}.`);
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function normalizeStoredEntry(value) {
+  if (typeof value === "string") {
+    return path.isAbsolute(value) ? { directory: value } : null;
+  }
+  if (!value || typeof value !== "object" || typeof value.directory !== "string") return null;
+  if (!path.isAbsolute(value.directory) || value.directory.length > 4096) return null;
+  const entry = { directory: value.directory };
+  if (typeof value.projectId === "string" && value.projectId.trim()) {
+    entry.projectId = value.projectId.trim().slice(0, 1024);
+  }
+  if (typeof value.name === "string" && value.name.trim()) {
+    entry.name = value.name.trim().slice(0, 200);
+  }
+  return entry;
+}
+
+async function canonicalFolder(value) {
+  if (typeof value !== "string" || !value.trim()) throw new Error("Invalid folder path.");
+  const expanded = expandHome(value.trim());
+  if (!path.isAbsolute(expanded) || expanded.includes("\0") || expanded.length > 4096) {
+    throw new Error("Choose an absolute folder path.");
+  }
+  let resolved;
+  try {
+    resolved = await fs.realpath(expanded);
+  } catch {
+    throw new Error("That folder does not exist.");
+  }
+  if (!(await fs.stat(resolved)).isDirectory()) throw new Error("That path is not a folder.");
+  return resolved;
+}
+
+function launchFolderChooser() {
+  const script =
+    'POSIX path of (choose folder with prompt "Choose a project folder to allow in Native File Actions")';
+  return new Promise((resolve, reject) => {
+    execFile(
+      "/usr/bin/osascript",
+      ["-e", script],
+      { timeout: CHOOSE_FOLDER_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const details = `${error.message || ""}\n${stderr || ""}`;
+          if (!error.killed && /User canceled|-128/.test(details)) {
+            resolve(null);
+            return;
+          }
+          reject(
+            new Error(
+              error.killed
+                ? "The folder chooser timed out."
+                : "Could not open the folder chooser on the host Mac."
+            )
+          );
+          return;
+        }
+        const folder = String(stdout).trim();
+        resolve(folder || null);
+      }
+    );
+  });
+}
+
 export function createServer({
   token,
   runner = async (args) => {
     await launch("/usr/bin/open", args, { timeout: OPEN_TIMEOUT_MS });
   },
   readSettings = readHostSettings,
+  chooseFolder = launchFolderChooser,
   auditLogPath = defaultAuditLogPath(),
+  configPath = defaultConfigPath(),
   platform = process.platform,
 } = {}) {
   let auditQueue = Promise.resolve();
+  let configQueue = Promise.resolve();
+  const folderJobs = new Map();
+  let activeFolderJob = null;
 
   const audit = (entry) => {
     if (!auditLogPath) return auditQueue;
@@ -245,24 +330,149 @@ export function createServer({
     return auditQueue;
   };
 
-  return http.createServer(async (req, res) => {
-    const remote = req.socket.remoteAddress || "";
-    const at = () => new Date().toISOString();
+  const readConfigFolders = async () => {
+    if (!configPath) return [];
+    let raw;
+    try {
+      raw = await fs.readFile(configPath, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return [];
+      throw new Error("Could not read the allowed project folders file.");
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error("The allowed project folders file is unreadable.");
+    }
+    if (!parsed || !Array.isArray(parsed.folders)) {
+      throw new Error("The allowed project folders file is unreadable.");
+    }
+    return parsed.folders.map(normalizeStoredEntry).filter(Boolean);
+  };
 
-    if (!authorized(req.headers.authorization, token)) {
-      await audit({ at: at(), action: "unauthorized", result: "unauthorized", remote });
-      return json(res, 401, { error: "Unauthorized" });
+  const writeConfigFolders = async (folders) => {
+    if (!configPath) throw new Error("Allowed project storage is unavailable.");
+    const dir = path.dirname(configPath);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = path.join(dir, `.allowed-projects.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmp, `${JSON.stringify({ version: 1, folders }, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      await fs.rename(tmp, configPath);
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
     }
-    if (req.method === "GET" && req.url === "/health") {
-      return json(res, 200, { ok: true });
-    }
-    if (req.method !== "POST" || req.url !== "/action") {
-      return json(res, 404, { error: "Not found" });
-    }
-    if (platform !== "darwin") {
-      return json(res, 400, { error: "macOS only." });
-    }
+  };
 
+  const mutateFolders = (mutator) => {
+    const run = configQueue.then(async () => {
+      const current = await readConfigFolders();
+      const next = await mutator(current);
+      await writeConfigFolders(next);
+      return next;
+    });
+    configQueue = run.catch(() => {});
+    return run;
+  };
+
+  const addFolder = async (input) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid folder request.");
+    }
+    const directory = await canonicalFolder(input.directory);
+    const projectId = optionalMetadata(input.projectId, "project ID", 1024);
+    const suppliedName = optionalMetadata(input.name, "name", 200);
+    return mutateFolders((folders) => {
+      const next = [...folders];
+      const index = next.findIndex(
+        (entry) =>
+          entry.directory === directory || (projectId && entry.projectId === projectId)
+      );
+      if (index >= 0) {
+        const merged = { ...next[index], directory };
+        if (projectId) merged.projectId = projectId;
+        if (suppliedName && (!next[index].name || projectId || !next[index].projectId)) {
+          merged.name = suppliedName;
+        }
+        next[index] = merged;
+      } else {
+        const entry = { directory };
+        if (projectId) entry.projectId = projectId;
+        entry.name = suppliedName || path.basename(directory);
+        next.push(entry);
+      }
+      return next;
+    });
+  };
+
+  const removeFolder = async (input) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid folder request.");
+    }
+    const projectId = optionalMetadata(input.projectId, "project ID", 1024);
+    const rawDirectory =
+      typeof input.directory === "string" && input.directory.trim()
+        ? expandHome(input.directory.trim())
+        : undefined;
+    if (!projectId && !rawDirectory) throw new Error("Choose a folder to remove.");
+    let directory;
+    if (rawDirectory) {
+      if (!path.isAbsolute(rawDirectory) || rawDirectory.includes("\0") || rawDirectory.length > 4096) {
+        throw new Error("Choose an absolute folder path.");
+      }
+      directory = await fs.realpath(rawDirectory).catch(() => path.resolve(rawDirectory));
+    }
+    return mutateFolders((folders) =>
+      folders.filter(
+        (entry) =>
+          !(
+            (directory && (entry.directory === directory || path.resolve(entry.directory) === directory)) ||
+            (projectId && entry.projectId === projectId)
+          )
+      )
+    );
+  };
+
+  const effectiveAllowedRoots = async (settings) => {
+    const [configured, fromSettings] = await Promise.all([
+      readConfigFolders(),
+      resolveAllowedProjects(settings?.[SETTINGS_KEY]),
+    ]);
+    const roots = new Set(fromSettings);
+    for (const entry of configured) {
+      try {
+        const resolved = await fs.realpath(entry.directory);
+        if ((await fs.stat(resolved)).isDirectory()) roots.add(resolved);
+      } catch {
+        // A folder that is no longer available grants nothing.
+      }
+    }
+    return [...roots];
+  };
+
+  const allowedSnapshot = async (settings) => {
+    const configured = await readConfigFolders();
+    const managed = configured.map((entry) => ({ ...entry }));
+    const seenLegacy = new Set();
+    const legacy = [];
+    for (const entry of parseProjectList(settings?.[SETTINGS_KEY])) {
+      let directory = path.resolve(entry);
+      try {
+        directory = await fs.realpath(directory);
+      } catch {
+        // Keep a missing manual folder visible so it can be corrected in Settings.
+      }
+      if (seenLegacy.has(directory)) continue;
+      seenLegacy.add(directory);
+      legacy.push(directory);
+    }
+    return { managed, legacy };
+  };
+
+  const readJsonBody = async (req) => {
     const chunks = [];
     let bytes = 0;
     let tooLarge = false;
@@ -277,18 +487,166 @@ export function createServer({
         chunks.push(chunk);
       }
     } catch {
-      return json(res, 400, { error: "Could not read the request." });
+      return { status: 400, error: "Could not read the request." };
     }
-    if (tooLarge) {
-      return json(res, 413, { error: "Request too large." });
+    if (tooLarge) return { status: 413, error: "Request too large." };
+    try {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      return { body: JSON.parse(raw) };
+    } catch {
+      return { status: 400, error: "Invalid JSON request." };
+    }
+  };
+
+  const pruneJobs = () => {
+    const cutoff = Date.now() - JOB_TTL_MS;
+    for (const [id, job] of folderJobs) {
+      if (job.finishedAt && job.finishedAt < cutoff) folderJobs.delete(id);
+    }
+  };
+
+  const startFolderJob = (remote) => {
+    pruneJobs();
+    if (activeFolderJob && folderJobs.get(activeFolderJob)?.state === "pending") {
+      return { jobId: activeFolderJob };
+    }
+    const jobId = randomUUID();
+    const job = { state: "pending", startedAt: Date.now() };
+    folderJobs.set(jobId, job);
+    activeFolderJob = jobId;
+
+    Promise.resolve()
+      .then(() => chooseFolder())
+      .then(async (selected) => {
+        if (!selected) {
+          Object.assign(job, { state: "done", cancelled: true, finishedAt: Date.now() });
+          return;
+        }
+        try {
+          const directory = await canonicalFolder(selected);
+          await addFolder({ directory });
+          Object.assign(job, { state: "done", folder: directory, finishedAt: Date.now() });
+          await audit({
+            at: new Date().toISOString(),
+            action: "allow-folder",
+            result: "ok",
+            category: "folder",
+            directory,
+            remote,
+          });
+        } catch (error) {
+          Object.assign(job, {
+            state: "error",
+            error: error?.message || "Could not save the chosen folder.",
+            finishedAt: Date.now(),
+          });
+        }
+      })
+      .catch((error) => {
+        Object.assign(job, {
+          state: "error",
+          error: error?.message || "Could not open the folder chooser on the host Mac.",
+          finishedAt: Date.now(),
+        });
+      })
+      .finally(() => {
+        if (activeFolderJob === jobId) activeFolderJob = null;
+      });
+    return { jobId };
+  };
+
+  return http.createServer(async (req, res) => {
+    const remote = req.socket.remoteAddress || "";
+    const at = () => new Date().toISOString();
+    const pathname = new URL(req.url || "/", "http://localhost").pathname;
+
+    if (!authorized(req.headers.authorization, token)) {
+      await audit({ at: at(), action: "unauthorized", result: "unauthorized", remote });
+      return json(res, 401, { error: "Unauthorized" });
+    }
+    if (req.method === "GET" && pathname === "/health") {
+      return json(res, 200, { ok: true });
     }
 
-    let body;
-    try {
-      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch {
-      return json(res, 400, { error: "Invalid JSON request." });
+    if (req.method === "GET" && pathname === "/allowed") {
+      try {
+        const settings = await Promise.resolve(readSettings()).catch(() => ({}));
+        return json(res, 200, await allowedSnapshot(settings));
+      } catch (error) {
+        return json(res, 400, { ok: false, error: error?.message || "Could not read allowed folders." });
+      }
     }
+
+    if (req.method === "POST" && pathname === "/allowed/add") {
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      try {
+        await addFolder(parsed.body);
+        const settings = await Promise.resolve(readSettings()).catch(() => ({}));
+        const snapshot = await allowedSnapshot(settings);
+        await audit({
+          at: at(),
+          action: "allow-folder",
+          result: "ok",
+          directory: typeof parsed.body?.directory === "string" ? parsed.body.directory : null,
+          remote,
+        });
+        return json(res, 200, { ok: true, ...snapshot });
+      } catch (error) {
+        return json(res, 400, { ok: false, error: error?.message || "Could not add the folder." });
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/allowed/remove") {
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      try {
+        await removeFolder(parsed.body);
+        const settings = await Promise.resolve(readSettings()).catch(() => ({}));
+        const snapshot = await allowedSnapshot(settings);
+        await audit({
+          at: at(),
+          action: "remove-folder",
+          result: "ok",
+          directory: typeof parsed.body?.directory === "string" ? parsed.body.directory : null,
+          remote,
+        });
+        return json(res, 200, { ok: true, ...snapshot });
+      } catch (error) {
+        return json(res, 400, { ok: false, error: error?.message || "Could not remove the folder." });
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/choose-folder/start") {
+      if (platform !== "darwin") return json(res, 400, { ok: false, error: "macOS only." });
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      return json(res, 200, startFolderJob(remote));
+    }
+
+    if (req.method === "POST" && pathname === "/choose-folder/status") {
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      const jobId = typeof parsed.body?.jobId === "string" ? parsed.body.jobId : "";
+      const job = folderJobs.get(jobId);
+      if (!job) return json(res, 404, { ok: false, error: "Unknown folder chooser job." });
+      const answer = { state: job.state };
+      if (job.cancelled) answer.cancelled = true;
+      if (job.folder) answer.folder = job.folder;
+      if (job.error) answer.error = job.error;
+      return json(res, 200, answer);
+    }
+
+    if (req.method !== "POST" || pathname !== "/action") {
+      return json(res, 404, { error: "Not found" });
+    }
+    if (platform !== "darwin") {
+      return json(res, 400, { error: "macOS only." });
+    }
+
+    const parsed = await readJsonBody(req);
+    if (parsed.error) return json(res, parsed.status, { error: parsed.error });
+    const body = parsed.body;
 
     const logBase = {
       at: at(),
@@ -301,7 +659,7 @@ export function createServer({
     let planned;
     try {
       const settings = await Promise.resolve(readSettings()).catch(() => ({}));
-      const allowedProjects = await resolveAllowedProjects(settings?.[SETTINGS_KEY]);
+      const allowedProjects = await effectiveAllowedRoots(settings);
       planned = await plan(body, { allowedProjects });
     } catch (error) {
       const message = error?.message || "Invalid request.";

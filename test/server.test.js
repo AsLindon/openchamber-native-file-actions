@@ -22,6 +22,7 @@ async function startServer(t, options = {}) {
   const server = createServer({
     token: TOKEN,
     auditLogPath: null,
+    configPath: null,
     readSettings: async () => ({}),
     runner: async () => {},
     platform: "darwin",
@@ -46,6 +47,34 @@ function postAction(base, body, headers = {}) {
     },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
+}
+
+function postService(base, pathname, body) {
+  return fetch(`${base}${pathname}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+function getService(base, pathname) {
+  return fetch(`${base}${pathname}`, {
+    headers: { Authorization: `Bearer ${TOKEN}` },
+  });
+}
+
+async function waitForJob(base, jobId) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const response = await postService(base, "/choose-folder/status", { jobId });
+    assert.equal(response.status, 200);
+    const job = await response.json();
+    if (job.state !== "pending") return job;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("Folder chooser job did not finish.");
 }
 
 async function readAudit(auditLogPath) {
@@ -273,6 +302,172 @@ test("reads allowed project folders from the host settings callback", async (t) 
     authorization: `Bearer ${TOKEN}`,
     body: { method: "settings.read", input: {} },
   });
+});
+
+test("manages allowed project folders through the panel endpoints", async (t) => {
+  const { tmp, directory, allowed, auditLogPath } = await fixture(t);
+  const configPath = path.join(tmp, "service-data", "allowed-projects.json");
+  await fs.writeFile(path.join(directory, "note.pdf"), "");
+  const calls = [];
+  let settings = {};
+  const options = {
+    configPath,
+    auditLogPath,
+    readSettings: async () => settings,
+    runner: async (args) => calls.push(args),
+  };
+  const base = await startServer(t, options);
+
+  const initial = await getService(base, "/allowed");
+  assert.equal(initial.status, 200);
+  assert.deepEqual(await initial.json(), { managed: [], legacy: [] });
+
+  const denied = await postAction(base, { action: "open-default", directory, path: "note.pdf" });
+  assert.equal(denied.status, 400);
+  assert.match((await denied.json()).error, /No allowed project folders/);
+  assert.equal(calls.length, 0);
+
+  const relative = await postService(base, "/allowed/add", { directory: "relative/path" });
+  assert.equal(relative.status, 400);
+  assert.match((await relative.json()).error, /absolute folder path/);
+
+  const missing = await postService(base, "/allowed/add", {
+    directory: path.join(tmp, "missing"),
+  });
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /does not exist/);
+
+  const added = await postService(base, "/allowed/add", {
+    directory,
+    projectId: "project-1",
+    name: "Demo project",
+  });
+  assert.equal(added.status, 200);
+  assert.deepEqual(await added.json(), {
+    ok: true,
+    managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+    legacy: [],
+  });
+  const configStat = await fs.stat(configPath);
+  assert.equal(configStat.mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), {
+    version: 1,
+    folders: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+  });
+
+  const reopened = await startServer(t, { ...options, auditLogPath: null });
+  const persisted = await getService(reopened, "/allowed");
+  assert.deepEqual(await persisted.json(), {
+    managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+    legacy: [],
+  });
+
+  settings = { [SETTINGS_KEY]: directory };
+  const withLegacy = await getService(base, "/allowed");
+  assert.deepEqual(await withLegacy.json(), {
+    managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+    legacy: [allowed],
+  });
+
+  const opened = await postAction(base, { action: "open-default", directory, path: "note.pdf" });
+  assert.equal(opened.status, 200);
+  assert.equal(calls.length, 1);
+
+  settings = {};
+  const removed = await postService(base, "/allowed/remove", {
+    directory: allowed,
+    projectId: "project-1",
+  });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(await removed.json(), { ok: true, managed: [], legacy: [] });
+
+  const deniedAgain = await postAction(base, { action: "open-default", directory, path: "note.pdf" });
+  assert.equal(deniedAgain.status, 400);
+  assert.equal(calls.length, 1);
+
+  const entries = await readAudit(auditLogPath);
+  assert.ok(entries.some((entry) => entry.action === "allow-folder" && entry.result === "ok"));
+  assert.ok(entries.some((entry) => entry.action === "remove-folder" && entry.result === "ok"));
+});
+
+test("chooses folders asynchronously and persists the selection", async (t) => {
+  const { tmp, allowed, auditLogPath } = await fixture(t);
+  const configPath = path.join(tmp, "service-data", "allowed-projects.json");
+  let resolveChoice = null;
+  let chooserCalls = 0;
+  const chooseFolder = () => {
+    chooserCalls += 1;
+    return new Promise((resolve) => {
+      resolveChoice = resolve;
+    });
+  };
+  const base = await startServer(t, {
+    configPath,
+    auditLogPath,
+    chooseFolder,
+    readSettings: async () => ({}),
+  });
+
+  const started = await postService(base, "/choose-folder/start", {});
+  assert.equal(started.status, 200);
+  const { jobId } = await started.json();
+  assert.equal(typeof jobId, "string");
+
+  const duplicate = await postService(base, "/choose-folder/start", {});
+  assert.deepEqual(await duplicate.json(), { jobId });
+  assert.equal(chooserCalls, 1);
+
+  const pending = await postService(base, "/choose-folder/status", { jobId });
+  assert.deepEqual(await pending.json(), { state: "pending" });
+
+  resolveChoice(allowed);
+  assert.deepEqual(await waitForJob(base, jobId), { state: "done", folder: allowed });
+
+  const snapshot = await getService(base, "/allowed");
+  assert.deepEqual(await snapshot.json(), {
+    managed: [{ directory: allowed, name: path.basename(allowed) }],
+    legacy: [],
+  });
+  const entries = await readAudit(auditLogPath);
+  assert.ok(
+    entries.some(
+      (entry) => entry.action === "allow-folder" && entry.category === "folder" && entry.directory === allowed
+    )
+  );
+
+  const secondStart = await postService(base, "/choose-folder/start", {});
+  assert.equal(secondStart.status, 200);
+  const { jobId: secondJobId } = await secondStart.json();
+  assert.notEqual(secondJobId, jobId);
+  for (let attempt = 0; attempt < 50 && chooserCalls < 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(chooserCalls, 2);
+  resolveChoice(null);
+  assert.deepEqual(await waitForJob(base, secondJobId), { state: "done", cancelled: true });
+});
+
+test("reports folder chooser errors and refuses non-macOS", async (t) => {
+  const base = await startServer(t, {
+    chooseFolder: async () => {
+      throw new Error("Could not open the folder chooser on the host Mac.");
+    },
+    readSettings: async () => ({}),
+  });
+  const started = await postService(base, "/choose-folder/start", {});
+  const { jobId } = await started.json();
+  assert.deepEqual(await waitForJob(base, jobId), {
+    state: "error",
+    error: "Could not open the folder chooser on the host Mac.",
+  });
+
+  const linux = await startServer(t, {
+    platform: "linux",
+    chooseFolder: async () => "/tmp/never-used",
+  });
+  const refused = await postService(linux, "/choose-folder/start", {});
+  assert.equal(refused.status, 400);
+  assert.deepEqual(await refused.json(), { ok: false, error: "macOS only." });
 });
 
 test("validates requests, refuses other platforms and reports launch failures", async (t) => {

@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- Custom file extensions for **Open in Default App**, managed in a new **Custom file extensions** card in the sidebar panel or through the optional **Settings → Extensions → Native File Actions → Additional file extensions** text field (shown read-only in the panel with a **Settings** badge).
+- `POST /extensions/add` and `POST /extensions/remove` service endpoints, `extensions` in `/allowed` responses, and `allow-extension` / `remove-extension` audit entries.
+- Custom extensions are saved in `allowed-projects.json` under `extensions`, with the existing backup and corruption recovery. Folder edits and extension edits preserve each other.
+- Explicitly adding `svg` or `xml` allows **Open in Default App** for those files; without a custom entry they stay reveal-only.
+
+### Changed
+
+- Custom extensions apply only to regular, non-executable files in allowed folders. App bundles, installers, executable files, launch-capable formats (`jar`, `terminal`, `command`, `action`, `dmg`, `mobileconfig`, `inetloc`, `tool`, `jnlp`, `url`, `webloc`) and calendar, contact and mail formats cannot be enabled as custom extensions, and **Import with Default App** and **Reveal in Finder** are unchanged.
+- Settings entries that are malformed, built-in or blocked are ignored and do not appear in the panel. Duplicate adds no longer write empty `allow-extension` audit entries, and **Remove** buttons name the folder or extension they remove for screen readers.
+- Tests cover custom extension planning rules, validation, the 100-extension limit, persistence, backup recovery, Settings merging and panel add/remove flows.
+
 ## [0.3.1] - 2026-12-29
 
 ### Fixed

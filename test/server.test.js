@@ -4,7 +4,13 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { createServer, MAX_REQUEST_BYTES, SETTINGS_KEY } from "../service/main.js";
+import {
+  createServer,
+  EXTENSIONS_SETTINGS_KEY,
+  MAX_CUSTOM_EXTENSIONS,
+  MAX_REQUEST_BYTES,
+  SETTINGS_KEY,
+} from "../service/main.js";
 
 const TOKEN = "test-service-token";
 
@@ -359,7 +365,11 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
 
   const initial = await getService(base, "/allowed");
   assert.equal(initial.status, 200);
-  assert.deepEqual(await initial.json(), { managed: [], legacy: [] });
+  assert.deepEqual(await initial.json(), {
+    managed: [],
+    legacy: [],
+    extensions: { managed: [], legacy: [] },
+  });
 
   const denied = await postAction(base, { action: "open-default", directory, path: "note.pdf" });
   assert.equal(denied.status, 400);
@@ -386,12 +396,14 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
     ok: true,
     managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
     legacy: [],
+    extensions: { managed: [], legacy: [] },
   });
   const configStat = await fs.stat(configPath);
   assert.equal(configStat.mode & 0o777, 0o600);
   const expectedConfig = {
     version: 1,
     folders: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+    extensions: [],
   };
   assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), expectedConfig);
   assert.deepEqual(JSON.parse(await fs.readFile(`${configPath}.bak`, "utf8")), expectedConfig);
@@ -401,6 +413,7 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
   assert.deepEqual(await persisted.json(), {
     managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
     legacy: [],
+    extensions: { managed: [], legacy: [] },
   });
 
   settings = { [SETTINGS_KEY]: directory };
@@ -408,6 +421,7 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
   assert.deepEqual(await withLegacy.json(), {
     managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
     legacy: [allowed],
+    extensions: { managed: [], legacy: [] },
   });
 
   const opened = await postAction(base, { action: "open-default", directory, path: "note.pdf" });
@@ -420,7 +434,12 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
     projectId: "project-1",
   });
   assert.equal(removed.status, 200);
-  assert.deepEqual(await removed.json(), { ok: true, managed: [], legacy: [] });
+  assert.deepEqual(await removed.json(), {
+    ok: true,
+    managed: [],
+    legacy: [],
+    extensions: { managed: [], legacy: [] },
+  });
 
   const deniedAgain = await postAction(base, { action: "open-default", directory, path: "note.pdf" });
   assert.equal(deniedAgain.status, 400);
@@ -429,6 +448,254 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
   const entries = await readAudit(auditLogPath);
   assert.ok(entries.some((entry) => entry.action === "allow-folder" && entry.result === "ok"));
   assert.ok(entries.some((entry) => entry.action === "remove-folder" && entry.result === "ok"));
+});
+
+test("manages custom file extensions and applies them to open-default", async (t) => {
+  const { tmp, directory, allowed, auditLogPath } = await fixture(t);
+  const configPath = path.join(tmp, "service-data", "allowed-projects.json");
+  await fs.writeFile(path.join(directory, "design.fig"), "");
+  await fs.writeFile(path.join(directory, "diagram.svg"), "");
+  await fs.writeFile(path.join(directory, "tool.svg"), "", { mode: 0o755 });
+  await fs.writeFile(path.join(directory, "installer.pkg"), "");
+  await fs.writeFile(path.join(directory, "archive.jar"), "");
+  await fs.writeFile(path.join(directory, "event.ics"), "");
+  const calls = [];
+  const base = await startServer(t, {
+    configPath,
+    auditLogPath,
+    runner: async (args) => calls.push(args),
+    readSettings: async () => ({ [SETTINGS_KEY]: directory }),
+  });
+
+  const before = await postAction(base, { action: "open-default", directory, path: "design.fig" });
+  assert.equal(before.status, 400);
+  assert.match((await before.json()).error, /not opened by default/);
+  assert.equal(calls.length, 0);
+
+  const added = await postService(base, "/extensions/add", { extensions: ".FIG, svg" });
+  assert.equal(added.status, 200);
+  assert.deepEqual(await added.json(), {
+    ok: true,
+    managed: [],
+    legacy: [allowed],
+    extensions: { managed: ["fig", "svg"], legacy: [] },
+  });
+  const stored = { version: 1, folders: [], extensions: ["fig", "svg"] };
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), stored);
+  assert.deepEqual(JSON.parse(await fs.readFile(`${configPath}.bak`, "utf8")), stored);
+
+  const duplicate = await postService(base, "/extensions/add", { extension: "fig" });
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), stored);
+
+  const folder = await postService(base, "/allowed/add", { directory });
+  assert.equal(folder.status, 200);
+  const storedWithFolder = {
+    version: 1,
+    folders: [{ directory: allowed, name: path.basename(allowed) }],
+    extensions: ["fig", "svg"],
+  };
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), storedWithFolder);
+
+  for (const name of ["design.fig", "diagram.svg"]) {
+    const opened = await postAction(base, { action: "open-default", directory, path: name });
+    assert.equal(opened.status, 200);
+    assert.deepEqual(await opened.json(), { ok: true, category: "open" });
+    assert.deepEqual(calls.at(-1), [path.join(allowed, name)]);
+  }
+
+  const executable = await postAction(base, { action: "open-default", directory, path: "tool.svg" });
+  assert.equal(executable.status, 400);
+  assert.match((await executable.json()).error, /non-executable/);
+
+  for (const [extensions, pattern] of [
+    ["../evil", /Invalid file extension/],
+    ["tar.gz", /Invalid file extension/],
+    [".pdf", /already opened by default/],
+    ["ics", /Import with Default App/],
+    ["pkg", /App bundles and installers/],
+    ["jar", /run code or change system settings/],
+    ["terminal", /run code or change system settings/],
+  ]) {
+    const bad = await postService(base, "/extensions/add", { extensions });
+    assert.equal(bad.status, 400, `expected rejection for ${extensions}`);
+    const body = await bad.json();
+    assert.equal(body.ok, false);
+    assert.match(body.error, pattern);
+  }
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), storedWithFolder);
+
+  const removed = await postService(base, "/extensions/remove", { extension: ".FIG" });
+  assert.equal(removed.status, 200);
+  const afterRemove = await removed.json();
+  assert.deepEqual(afterRemove.extensions, { managed: ["svg"], legacy: [] });
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), {
+    version: 1,
+    folders: [{ directory: allowed, name: path.basename(allowed) }],
+    extensions: ["svg"],
+  });
+  const closed = await postAction(base, { action: "open-default", directory, path: "design.fig" });
+  assert.equal(closed.status, 400);
+
+  // Hand-edited config entries for reserved, launch-capable or import formats are ignored.
+  await fs.writeFile(
+    configPath,
+    `${JSON.stringify({ version: 1, folders: [], extensions: ["fig", "pkg", "ics", "jar"] }, null, 2)}\n`
+  );
+  const sanitized = await getService(base, "/allowed");
+  assert.deepEqual((await sanitized.json()).extensions, { managed: ["fig"], legacy: [] });
+  const pkg = await postAction(base, { action: "open-default", directory, path: "installer.pkg" });
+  assert.equal(pkg.status, 400);
+  assert.match((await pkg.json()).error, /not opened by default/);
+  const jar = await postAction(base, { action: "open-default", directory, path: "archive.jar" });
+  assert.equal(jar.status, 400);
+  assert.match((await jar.json()).error, /not opened by default/);
+  const calendar = await postAction(base, { action: "open-default", directory, path: "event.ics" });
+  assert.equal(calendar.status, 400);
+  assert.match((await calendar.json()).error, /Use Import with Default App/);
+
+  const entries = await readAudit(auditLogPath);
+  assert.ok(entries.some((entry) => entry.action === "allow-extension" && entry.result === "ok"));
+  assert.ok(entries.some((entry) => entry.action === "remove-extension" && entry.result === "ok"));
+});
+
+test("limits custom file extensions and skips audit entries for duplicates", async (t) => {
+  const { tmp, directory, auditLogPath } = await fixture(t);
+  const configPath = path.join(tmp, "service-data", "allowed-projects.json");
+  const base = await startServer(t, {
+    configPath,
+    auditLogPath,
+    readSettings: async () => ({ [SETTINGS_KEY]: directory }),
+  });
+
+  const names = Array.from({ length: MAX_CUSTOM_EXTENSIONS }, (_, index) => `x${index}`);
+  const added = await postService(base, "/extensions/add", { extensions: names.join(", ") });
+  assert.equal(added.status, 200);
+  assert.equal((await added.json()).extensions.managed.length, MAX_CUSTOM_EXTENSIONS);
+
+  const overflow = await postService(base, "/extensions/add", { extensions: "overflow" });
+  assert.equal(overflow.status, 400);
+  assert.match((await overflow.json()).error, /Up to 100 custom file extensions/);
+  assert.equal(
+    JSON.parse(await fs.readFile(configPath, "utf8")).extensions.length,
+    MAX_CUSTOM_EXTENSIONS
+  );
+
+  const duplicate = await postService(base, "/extensions/add", { extensions: " X0 " });
+  assert.equal(duplicate.status, 200);
+  assert.equal((await duplicate.json()).extensions.managed.length, MAX_CUSTOM_EXTENSIONS);
+
+  let allowEntries = (await readAudit(auditLogPath)).filter(
+    (entry) => entry.action === "allow-extension"
+  );
+  assert.equal(allowEntries.length, 1);
+  assert.deepEqual(allowEntries[0].extensions, names);
+
+  const removed = await postService(base, "/extensions/remove", { extension: "x0" });
+  assert.equal(removed.status, 200);
+  const freed = await postService(base, "/extensions/add", { extensions: "overflow" });
+  assert.equal(freed.status, 200);
+  allowEntries = (await readAudit(auditLogPath)).filter(
+    (entry) => entry.action === "allow-extension"
+  );
+  assert.equal(allowEntries.length, 2);
+  assert.deepEqual(allowEntries[1].extensions, ["overflow"]);
+});
+
+test("keeps custom extensions when folders change and deduplicates Settings overlap", async (t) => {
+  const { tmp, directory, allowed } = await fixture(t);
+  const configPath = path.join(tmp, "service-data", "allowed-projects.json");
+  await fs.writeFile(path.join(directory, "design.fig"), "");
+  const calls = [];
+  const settings = {
+    [SETTINGS_KEY]: directory,
+    [EXTENSIONS_SETTINGS_KEY]: "fig, drawio",
+  };
+  const base = await startServer(t, {
+    configPath,
+    auditLogPath: null,
+    runner: async (args) => calls.push(args),
+    readSettings: async () => settings,
+  });
+
+  const addedExtension = await postService(base, "/extensions/add", { extensions: "fig" });
+  assert.equal(addedExtension.status, 200);
+  assert.deepEqual((await addedExtension.json()).extensions, {
+    managed: ["fig"],
+    legacy: ["fig", "drawio"],
+  });
+
+  const addedFolder = await postService(base, "/allowed/add", { directory });
+  assert.equal(addedFolder.status, 200);
+
+  const removedFolder = await postService(base, "/allowed/remove", { directory });
+  assert.equal(removedFolder.status, 200);
+  const afterFolderRemoval = await removedFolder.json();
+  assert.deepEqual(afterFolderRemoval.managed, []);
+  assert.deepEqual(afterFolderRemoval.extensions, {
+    managed: ["fig"],
+    legacy: ["fig", "drawio"],
+  });
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), {
+    version: 1,
+    folders: [],
+    extensions: ["fig"],
+  });
+
+  // The extension and folder still work through Settings after the managed folder is removed.
+  const opened = await postAction(base, { action: "open-default", directory, path: "design.fig" });
+  assert.equal(opened.status, 200);
+  assert.deepEqual(calls, [[path.join(allowed, "design.fig")]]);
+
+  // Removing the managed copy leaves Settings in effect.
+  const removedExtension = await postService(base, "/extensions/remove", { extension: "fig" });
+  assert.equal(removedExtension.status, 200);
+  assert.deepEqual((await removedExtension.json()).extensions, {
+    managed: [],
+    legacy: ["fig", "drawio"],
+  });
+  const stillOpened = await postAction(base, { action: "open-default", directory, path: "design.fig" });
+  assert.equal(stillOpened.status, 200);
+});
+
+test("merges custom file extensions from Settings and ignores reserved values", async (t) => {
+  const { directory, allowed, auditLogPath } = await fixture(t);
+  await fs.writeFile(path.join(directory, "design.fig"), "");
+  await fs.writeFile(path.join(directory, "diagram.svg"), "");
+  await fs.writeFile(path.join(directory, "report.pdf"), "");
+  await fs.writeFile(path.join(directory, "archive.jar"), "");
+  let settings = {
+    [SETTINGS_KEY]: directory,
+    [EXTENSIONS_SETTINGS_KEY]: "fig, .SVG bad/token report.pdf ics app jar",
+  };
+  const calls = [];
+  const base = await startServer(t, {
+    auditLogPath,
+    runner: async (args) => calls.push(args),
+    readSettings: async () => settings,
+  });
+
+  const allowedResponse = await getService(base, "/allowed");
+  assert.deepEqual(await allowedResponse.json(), {
+    managed: [],
+    legacy: [allowed],
+    extensions: { managed: [], legacy: ["fig", "svg"] },
+  });
+
+  for (const name of ["design.fig", "diagram.svg", "report.pdf"]) {
+    const opened = await postAction(base, { action: "open-default", directory, path: name });
+    assert.equal(opened.status, 200);
+  }
+  assert.equal(calls.length, 3);
+
+  const jar = await postAction(base, { action: "open-default", directory, path: "archive.jar" });
+  assert.equal(jar.status, 400);
+  assert.match((await jar.json()).error, /not opened by default/);
+
+  settings = { [SETTINGS_KEY]: directory, [EXTENSIONS_SETTINGS_KEY]: "" };
+  const closed = await postAction(base, { action: "open-default", directory, path: "design.fig" });
+  assert.equal(closed.status, 400);
+  assert.match((await closed.json()).error, /not opened by default/);
 });
 
 test("recovers a corrupt allowed-project file from its backup or quarantines it", async (t) => {
@@ -440,6 +707,7 @@ test("recovers a corrupt allowed-project file from its backup or quarantines it"
   const validConfig = {
     version: 1,
     folders: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+    extensions: ["fig"],
   };
   await fs.writeFile(backupPath, `${JSON.stringify(validConfig, null, 2)}\n`);
   await fs.writeFile(configPath, "{ broken json");
@@ -450,6 +718,7 @@ test("recovers a corrupt allowed-project file from its backup or quarantines it"
   assert.deepEqual(await recovered.json(), {
     managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
     legacy: [],
+    extensions: { managed: ["fig"], legacy: [] },
   });
   assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), validConfig);
 
@@ -457,7 +726,11 @@ test("recovers a corrupt allowed-project file from its backup or quarantines it"
   await fs.writeFile(backupPath, "also not json");
   const empty = await getService(base, "/allowed");
   assert.equal(empty.status, 200);
-  assert.deepEqual(await empty.json(), { managed: [], legacy: [] });
+  assert.deepEqual(await empty.json(), {
+    managed: [],
+    legacy: [],
+    extensions: { managed: [], legacy: [] },
+  });
   const files = await fs.readdir(dataDir);
   assert.ok(files.some((name) => name.startsWith("allowed-projects.json.corrupt-")));
 
@@ -466,6 +739,7 @@ test("recovers a corrupt allowed-project file from its backup or quarantines it"
   assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), {
     version: 1,
     folders: [{ directory: allowed, name: path.basename(allowed) }],
+    extensions: [],
   });
 });
 
@@ -506,6 +780,7 @@ test("chooses folders asynchronously and persists the selection", async (t) => {
   assert.deepEqual(await snapshot.json(), {
     managed: [{ directory: allowed, name: path.basename(allowed) }],
     legacy: [],
+    extensions: { managed: [], legacy: [] },
   });
   const entries = await readAudit(auditLogPath);
   assert.ok(

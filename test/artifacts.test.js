@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACTIONS } from "../service/main.js";
+import { ACTIONS, EXTENSIONS_SETTINGS_KEY, SETTINGS_KEY } from "../service/main.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (relative) => fs.readFile(path.join(root, relative), "utf8");
@@ -51,6 +51,20 @@ test("manifest entries, action ids and the release ZIP stay in sync", async () =
   assert.ok(setMatch, "background/main.js no longer declares its action set");
   const backgroundActions = [...setMatch[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual([...backgroundActions].sort(), [...manifestActions].sort());
+
+  assert.ok(Array.isArray(contributes.settings) && contributes.settings.length > 0);
+  const settingsFields = contributes.settings.flatMap((section) => {
+    assert.ok(typeof section.title === "string" && section.title.length > 0);
+    assert.ok(Array.isArray(section.fields) && section.fields.length > 0);
+    return section.fields;
+  });
+  const settingsIds = settingsFields.map((field) => field.id);
+  assert.equal(new Set(settingsIds).size, settingsIds.length);
+  for (const id of [SETTINGS_KEY, EXTENSIONS_SETTINGS_KEY]) {
+    const field = settingsFields.find((candidate) => candidate.id === id);
+    assert.ok(field, `manifest settings are missing the ${id} field`);
+    assert.equal(field.type, "text");
+  }
 
   const packFiles = pkg.scripts.pack.trim().split(/\s+/);
   assert.equal(packFiles[0], "zip");

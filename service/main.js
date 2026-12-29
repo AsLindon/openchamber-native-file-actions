@@ -13,7 +13,10 @@ export const OPEN_TIMEOUT_MS = 15_000;
 export const MAX_REQUEST_BYTES = 16_000;
 export const MAX_AUDIT_LOG_BYTES = 1_000_000;
 export const SETTINGS_KEY = "allowed-projects";
+export const EXTENSIONS_SETTINGS_KEY = "custom-extensions";
+export const MAX_CUSTOM_EXTENSIONS = 100;
 export const ACTIONS = new Set(["open-default", "import-default", "reveal-finder"]);
+const CUSTOM_EXTENSION_PATTERN = /^[a-z0-9][a-z0-9+_-]{0,23}$/;
 
 const SERVICE_HOST_PATH = "/service/call";
 const SETTINGS_TIMEOUT_MS = 5_000;
@@ -46,6 +49,22 @@ const BLOCKED_BUNDLE_EXTENSIONS = new Set([
   "xpc",
 ]);
 
+// These formats run code, mount volumes or change system settings when opened,
+// so custom file extensions cannot enable them. Reveal in Finder still works.
+const BLOCKED_CUSTOM_EXTENSIONS = new Set([
+  "action",
+  "command",
+  "dmg",
+  "inetloc",
+  "jar",
+  "jnlp",
+  "mobileconfig",
+  "terminal",
+  "tool",
+  "url",
+  "webloc",
+]);
+
 // Active formats such as SVG and XML are deliberately left out; Reveal in Finder still works.
 const OPENABLE_EXTENSIONS = new Set(
   (
@@ -56,6 +75,90 @@ const OPENABLE_EXTENSIONS = new Set(
     "psd psb aac aiff aif alac caf ogg opus m4b m4v avi webm mpg mpeg mobi azw azw3 cbz cbr"
   ).split(" ")
 );
+
+function isEligibleCustomExtension(extension) {
+  return (
+    !OPENABLE_EXTENSIONS.has(extension) &&
+    !IMPORT_EXTENSIONS.has(extension) &&
+    !BLOCKED_BUNDLE_EXTENSIONS.has(extension) &&
+    !BLOCKED_CUSTOM_EXTENSIONS.has(extension)
+  );
+}
+
+export function normalizeExtension(value) {
+  if (typeof value !== "string") return null;
+  let extension = value.trim().toLowerCase();
+  if (extension.startsWith(".")) extension = extension.slice(1);
+  return CUSTOM_EXTENSION_PATTERN.test(extension) ? extension : null;
+}
+
+export function parseExtensionList(value) {
+  if (typeof value !== "string") return [];
+  return value
+    .split(/[\s,]+/)
+    .map(normalizeExtension)
+    .filter(Boolean);
+}
+
+export function normalizeCustomExtensions(values) {
+  const result = [];
+  const seen = new Set();
+  for (const value of Array.isArray(values) ? values : []) {
+    const extension = normalizeExtension(value);
+    if (!extension || seen.has(extension) || !isEligibleCustomExtension(extension)) continue;
+    seen.add(extension);
+    result.push(extension);
+  }
+  return result;
+}
+
+function validateCustomExtension(value) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed) throw new Error("Enter a file extension, for example: fig.");
+  const extension = normalizeExtension(trimmed);
+  if (!extension) {
+    throw new Error(
+      `Invalid file extension: ${trimmed.slice(0, 40)}. Use letters, digits, +, _ or - (for example: fig).`
+    );
+  }
+  if (IMPORT_EXTENSIONS.has(extension)) {
+    throw new Error("Calendar, contact and email files use Import with Default App.");
+  }
+  if (BLOCKED_BUNDLE_EXTENSIONS.has(extension)) {
+    throw new Error("App bundles and installers cannot be added as custom file extensions.");
+  }
+  if (BLOCKED_CUSTOM_EXTENSIONS.has(extension)) {
+    throw new Error(
+      "This file type can run code or change system settings and cannot be added as a custom file extension."
+    );
+  }
+  if (OPENABLE_EXTENSIONS.has(extension)) {
+    throw new Error(`.${extension} is already opened by default.`);
+  }
+  return extension;
+}
+
+function extensionTokensFromBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("Invalid extension request.");
+  }
+  const raw = body.extension !== undefined ? body.extension : body.extensions;
+  const values = Array.isArray(raw) ? raw : [raw];
+  const tokens = [];
+  for (const value of values) {
+    if (typeof value !== "string") {
+      throw new Error("Enter a file extension, for example: fig.");
+    }
+    for (const part of value.split(/[\s,]+/)) {
+      if (part) tokens.push(part);
+    }
+  }
+  if (tokens.length === 0) throw new Error("Enter a file extension, for example: fig.");
+  if (tokens.length > MAX_CUSTOM_EXTENSIONS) {
+    throw new Error(`Add at most ${MAX_CUSTOM_EXTENSIONS} file extensions at once.`);
+  }
+  return tokens;
+}
 
 function within(root, target) {
   const rel = path.relative(root, target);
@@ -98,7 +201,7 @@ export async function resolveAllowedProjects(value) {
   return [...roots];
 }
 
-export async function plan(body, { allowedProjects = [] } = {}) {
+export async function plan(body, { allowedProjects = [], customExtensions = [] } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new Error("Invalid request.");
   }
@@ -162,6 +265,7 @@ export async function plan(body, { allowedProjects = [] } = {}) {
   }
 
   const ext = path.extname(target).slice(1).toLowerCase();
+  const customOpenable = new Set(normalizeCustomExtensions(customExtensions));
 
   if (stat.isDirectory()) {
     if (body.action === "import-default") {
@@ -198,7 +302,7 @@ export async function plan(body, { allowedProjects = [] } = {}) {
       "Calendar, contact and email files import into their default app. Use Import with Default App."
     );
   }
-  if (!OPENABLE_EXTENSIONS.has(ext)) {
+  if (!OPENABLE_EXTENSIONS.has(ext) && !customOpenable.has(ext)) {
     throw new Error("This file type is not opened by default. Use Reveal in Finder.");
   }
   return { args: [target], target, category: "open" };
@@ -287,7 +391,7 @@ function normalizeStoredEntry(value) {
   return entry;
 }
 
-function parseStoredFolders(raw) {
+function parseStoredConfig(raw) {
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -295,7 +399,10 @@ function parseStoredFolders(raw) {
     return null;
   }
   if (!parsed || !Array.isArray(parsed.folders)) return null;
-  return parsed.folders.map(normalizeStoredEntry).filter(Boolean);
+  return {
+    folders: parsed.folders.map(normalizeStoredEntry).filter(Boolean),
+    extensions: normalizeCustomExtensions(parsed.extensions),
+  };
 }
 
 async function canonicalFolder(value) {
@@ -408,23 +515,25 @@ export function createServer({
     }
   };
 
-  const writeConfigFolders = async (folders) => {
+  const emptyConfig = () => ({ folders: [], extensions: [] });
+
+  const writeConfig = async ({ folders, extensions }) => {
     if (!configPath) throw new Error("Allowed project storage is unavailable.");
-    const payload = `${JSON.stringify({ version: 1, folders }, null, 2)}\n`;
+    const payload = `${JSON.stringify({ version: 1, folders, extensions }, null, 2)}\n`;
     await writeConfigFile(configPath, payload);
     await writeConfigFile(configBackupPath, payload).catch(() => {});
   };
 
-  const readConfigFolders = async () => {
-    if (!configPath) return [];
+  const readConfig = async () => {
+    if (!configPath) return emptyConfig();
     let raw;
     try {
       raw = await fs.readFile(configPath, "utf8");
     } catch (error) {
-      if (error?.code === "ENOENT") return [];
-      throw new Error("Could not read the allowed project folders file.");
+      if (error?.code === "ENOENT") return emptyConfig();
+      throw new Error("Could not read the allowed-projects settings file.");
     }
-    const parsed = parseStoredFolders(raw);
+    const parsed = parseStoredConfig(raw);
     if (parsed) return parsed;
 
     let backupRaw = null;
@@ -433,10 +542,9 @@ export function createServer({
     } catch {
       // A missing backup leaves only the corrupt main file to quarantine.
     }
-    const backup = backupRaw === null ? null : parseStoredFolders(backupRaw);
+    const backup = backupRaw === null ? null : parseStoredConfig(backupRaw);
     if (backup) {
-      const payload = `${JSON.stringify({ version: 1, folders: backup }, null, 2)}\n`;
-      await writeConfigFile(configPath, payload).catch(() => {});
+      await writeConfig(backup).catch(() => {});
       return backup;
     }
     try {
@@ -445,14 +553,14 @@ export function createServer({
     } catch {
       // If the file cannot be moved, a later save replaces it through the atomic rename.
     }
-    return [];
+    return emptyConfig();
   };
 
-  const mutateFolders = (mutator) => {
+  const mutateConfig = (mutator) => {
     const run = configQueue.then(async () => {
-      const current = await readConfigFolders();
+      const current = await readConfig();
       const next = await mutator(current);
-      await writeConfigFolders(next);
+      await writeConfig(next);
       return next;
     });
     configQueue = run.catch(() => {});
@@ -466,8 +574,8 @@ export function createServer({
     const directory = await canonicalFolder(input.directory);
     const projectId = optionalMetadata(input.projectId, "project ID", 1024);
     const suppliedName = optionalMetadata(input.name, "name", 200);
-    return mutateFolders((folders) => {
-      const next = [...folders];
+    return mutateConfig((config) => {
+      const next = [...config.folders];
       const index = next.findIndex(
         (entry) =>
           entry.directory === directory || (projectId && entry.projectId === projectId)
@@ -485,7 +593,7 @@ export function createServer({
         entry.name = suppliedName || path.basename(directory);
         next.push(entry);
       }
-      return next;
+      return { ...config, folders: next };
     });
   };
 
@@ -506,24 +614,60 @@ export function createServer({
       }
       directory = await fs.realpath(rawDirectory).catch(() => path.resolve(rawDirectory));
     }
-    return mutateFolders((folders) =>
-      folders.filter(
+    return mutateConfig((config) => ({
+      ...config,
+      folders: config.folders.filter(
         (entry) =>
           !(
             (directory && (entry.directory === directory || path.resolve(entry.directory) === directory)) ||
             (projectId && entry.projectId === projectId)
           )
-      )
-    );
+      ),
+    }));
   };
 
+  const addExtensions = async (input) => {
+    const tokens = extensionTokensFromBody(input);
+    const validated = [];
+    for (const token of tokens) {
+      const extension = validateCustomExtension(token);
+      if (!validated.includes(extension)) validated.push(extension);
+    }
+    let added = [];
+    await mutateConfig((config) => {
+      added = validated.filter((extension) => !config.extensions.includes(extension));
+      const extensions = [...config.extensions, ...added];
+      if (extensions.length > MAX_CUSTOM_EXTENSIONS) {
+        throw new Error(`Up to ${MAX_CUSTOM_EXTENSIONS} custom file extensions can be allowed.`);
+      }
+      return { ...config, extensions };
+    });
+    return { added };
+  };
+
+  const removeExtension = async (input) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid extension request.");
+    }
+    const extension = normalizeExtension(input.extension);
+    if (!extension) throw new Error("Invalid file extension.");
+    await mutateConfig((config) => ({
+      ...config,
+      extensions: config.extensions.filter((item) => item !== extension),
+    }));
+    return extension;
+  };
+
+  const settingsCustomExtensions = (settings) =>
+    normalizeCustomExtensions(parseExtensionList(settings?.[EXTENSIONS_SETTINGS_KEY]));
+
   const effectiveAllowedRoots = async (settings) => {
-    const [configured, fromSettings] = await Promise.all([
-      readConfigFolders(),
+    const [config, fromSettings] = await Promise.all([
+      readConfig(),
       resolveAllowedProjects(settings?.[SETTINGS_KEY]),
     ]);
     const roots = new Set(fromSettings);
-    for (const entry of configured) {
+    for (const entry of config.folders) {
       try {
         const resolved = await fs.realpath(entry.directory);
         if ((await fs.stat(resolved)).isDirectory()) roots.add(resolved);
@@ -534,9 +678,14 @@ export function createServer({
     return [...roots];
   };
 
+  const effectiveCustomExtensions = async (settings) => {
+    const config = await readConfig();
+    return normalizeCustomExtensions([...config.extensions, ...settingsCustomExtensions(settings)]);
+  };
+
   const allowedSnapshot = async (settings) => {
-    const configured = await readConfigFolders();
-    const managed = configured.map((entry) => ({ ...entry }));
+    const config = await readConfig();
+    const managed = config.folders.map((entry) => ({ ...entry }));
     const seenLegacy = new Set();
     const legacy = [];
     for (const entry of parseProjectList(settings?.[SETTINGS_KEY])) {
@@ -550,7 +699,14 @@ export function createServer({
       seenLegacy.add(directory);
       legacy.push(directory);
     }
-    return { managed, legacy };
+    return {
+      managed,
+      legacy,
+      extensions: {
+        managed: [...config.extensions],
+        legacy: [...new Set(settingsCustomExtensions(settings))],
+      },
+    };
   };
 
   const readJsonBody = async (req) => {
@@ -699,6 +855,54 @@ export function createServer({
       }
     }
 
+    if (req.method === "POST" && pathname === "/extensions/add") {
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      try {
+        const { added } = await addExtensions(parsed.body);
+        const settings = await Promise.resolve(readSettings()).catch(() => ({}));
+        const snapshot = await allowedSnapshot(settings);
+        if (added.length > 0) {
+          await audit({
+            at: at(),
+            action: "allow-extension",
+            result: "ok",
+            extensions: added,
+            remote,
+          });
+        }
+        return json(res, 200, { ok: true, ...snapshot });
+      } catch (error) {
+        return json(res, 400, {
+          ok: false,
+          error: error?.message || "Could not add the file extension.",
+        });
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/extensions/remove") {
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      try {
+        const extension = await removeExtension(parsed.body);
+        const settings = await Promise.resolve(readSettings()).catch(() => ({}));
+        const snapshot = await allowedSnapshot(settings);
+        await audit({
+          at: at(),
+          action: "remove-extension",
+          result: "ok",
+          extension,
+          remote,
+        });
+        return json(res, 200, { ok: true, ...snapshot });
+      } catch (error) {
+        return json(res, 400, {
+          ok: false,
+          error: error?.message || "Could not remove the file extension.",
+        });
+      }
+    }
+
     if (req.method === "POST" && pathname === "/choose-folder/start") {
       if (platform !== "darwin") return json(res, 400, { ok: false, error: "macOS only." });
       const parsed = await readJsonBody(req);
@@ -741,8 +945,11 @@ export function createServer({
     let planned;
     try {
       const settings = await Promise.resolve(readSettings()).catch(() => ({}));
-      const allowedProjects = await effectiveAllowedRoots(settings);
-      planned = await plan(body, { allowedProjects });
+      const [allowedProjects, customExtensions] = await Promise.all([
+        effectiveAllowedRoots(settings),
+        effectiveCustomExtensions(settings),
+      ]);
+      planned = await plan(body, { allowedProjects, customExtensions });
     } catch (error) {
       const message = error?.message || "Invalid request.";
       await audit({ ...logBase, result: "rejected", error: message });

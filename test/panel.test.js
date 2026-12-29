@@ -20,6 +20,7 @@ class FakeElement {
     this.checked = false;
     this.type = "";
     this.title = "";
+    this.attributes = {};
     const vars = new Map();
     this.style = {
       colorScheme: "",
@@ -44,6 +45,14 @@ class FakeElement {
     (this.listeners[type] ||= []).push(handler);
   }
 
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+
   click() {
     for (const handler of this.listeners.click || []) handler({});
   }
@@ -61,7 +70,19 @@ function allElements(root) {
 }
 
 function loadPanel() {
-  const ids = ["refresh", "status", "projects", "projects-count", "allowed", "choose-folder"];
+  const ids = [
+    "refresh",
+    "status",
+    "projects",
+    "projects-count",
+    "allowed",
+    "choose-folder",
+    "extension-form",
+    "extension-input",
+    "add-extension",
+    "extensions",
+    "extensions-count",
+  ];
   const elements = Object.fromEntries(ids.map((id) => [id, new FakeElement("div", id)]));
   const documentElement = new FakeElement("html");
   const posted = [];
@@ -229,6 +250,7 @@ test("panel connects, lists projects, applies the theme and toggles a project", 
     (node) => node.tagName === "BUTTON" && node.textContent === "Remove"
   );
   assert.ok(removeButton);
+  assert.equal(removeButton.getAttribute("aria-label"), "Remove Demo");
   assert.equal(panel.elements.status.hidden, false);
   assert.match(panel.elements.status.textContent, /Demo is now allowed/);
   assert.equal(panel.timers.size, 0);
@@ -306,4 +328,232 @@ test("panel shows project permission errors and disabled legacy projects", async
   );
   assert.ok(badge);
   assert.equal(panel2.timers.size, 0);
+});
+
+test("panel adds and removes custom file extensions and shows Settings entries", async () => {
+  const panel = loadPanel();
+  panel.sendHost(envelope({ type: "ready", payload: { theme: {} } }));
+  const workspaceRequest = panel.posted.find((message) => message.type === "workspace-read");
+  const allowedRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed"
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: workspaceRequest.id,
+      ok: true,
+      payload: { kind: "projects", state: "ready", projects: [] },
+    })
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: allowedRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          managed: [],
+          legacy: [],
+          extensions: { managed: ["fig"], legacy: ["drawio"] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  const rows = () =>
+    allElements(panel.elements.extensions).filter((node) => node.className === "row");
+  assert.equal(rows().length, 2);
+  assert.equal(panel.elements["extensions-count"].textContent, "2");
+  const legacyBadge = allElements(panel.elements.extensions).find(
+    (node) => node.className === "badge" && node.textContent === "Settings"
+  );
+  assert.ok(legacyBadge);
+  const removeButtons = allElements(panel.elements.extensions).filter(
+    (node) => node.tagName === "BUTTON" && node.textContent === "Remove"
+  );
+  assert.equal(removeButtons.length, 1);
+
+  panel.elements["extension-input"].value = ".SKETCH";
+  for (const handler of panel.elements["extension-form"].listeners.submit || []) {
+    handler({ preventDefault() {} });
+  }
+  await tick();
+  const addRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/extensions/add"
+  );
+  assert.ok(addRequest);
+  assert.deepEqual(JSON.parse(addRequest.payload.body), { extensions: ".SKETCH" });
+  assert.equal(panel.elements["extension-input"].disabled, true);
+
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: addRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          managed: [],
+          legacy: [],
+          extensions: { managed: ["fig", "sketch"], legacy: ["drawio"] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  assert.equal(rows().length, 3);
+  assert.equal(panel.elements["extension-input"].value, "");
+  assert.match(panel.elements.status.textContent, /\.sketch added/);
+  assert.equal(panel.elements["extensions-count"].textContent, "3");
+
+  const remove = allElements(panel.elements.extensions).find(
+    (node) => node.tagName === "BUTTON" && node.textContent === "Remove"
+  );
+  assert.ok(remove);
+  assert.equal(remove.getAttribute("aria-label"), "Remove .fig");
+  remove.click();
+  await tick();
+  const removeRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/extensions/remove"
+  );
+  assert.ok(removeRequest);
+  assert.deepEqual(JSON.parse(removeRequest.payload.body), { extension: "fig" });
+
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: removeRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          managed: [],
+          legacy: [],
+          extensions: { managed: ["sketch"], legacy: ["drawio"] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  assert.equal(rows().length, 2);
+  assert.match(panel.elements.status.textContent, /\.fig was removed/);
+
+  // Errors leave the typed value in place for correction.
+  panel.elements["extension-input"].value = "bad/ext";
+  for (const handler of panel.elements["extension-form"].listeners.submit || []) {
+    handler({ preventDefault() {} });
+  }
+  await tick();
+  const badRequest = panel.posted
+    .filter(
+      (message) => message.type === "service-request" && message.payload.path === "/extensions/add"
+    )
+    .at(-1);
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: badRequest.id,
+      ok: true,
+      payload: {
+        status: 400,
+        body: JSON.stringify({ ok: false, error: "Invalid file extension: bad/ext." }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+  assert.match(panel.elements.status.textContent, /Invalid file extension/);
+  assert.equal(panel.elements["extension-input"].value, "bad/ext");
+  assert.equal(panel.timers.size, 0);
+});
+
+test("panel deduplicates extensions listed in both the panel and Settings", async () => {
+  const panel = loadPanel();
+  panel.sendHost(envelope({ type: "ready", payload: { theme: {} } }));
+  const workspaceRequest = panel.posted.find((message) => message.type === "workspace-read");
+  const allowedRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed"
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: workspaceRequest.id,
+      ok: true,
+      payload: { kind: "projects", state: "ready", projects: [] },
+    })
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: allowedRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          managed: [],
+          legacy: [],
+          extensions: { managed: ["fig"], legacy: ["fig", "drawio"] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  const rows = () =>
+    allElements(panel.elements.extensions).filter((node) => node.className === "row");
+  const badges = () =>
+    allElements(panel.elements.extensions).filter(
+      (node) => node.className === "badge" && node.textContent === "Settings"
+    );
+  assert.equal(rows().length, 2);
+  assert.equal(badges().length, 1);
+  assert.equal(panel.elements["extensions-count"].textContent, "2");
+
+  // Removing the managed copy leaves the Settings entry visible as read-only.
+  const remove = allElements(panel.elements.extensions).find(
+    (node) => node.tagName === "BUTTON" && node.textContent === "Remove"
+  );
+  assert.ok(remove);
+  remove.click();
+  await tick();
+  const removeRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/extensions/remove"
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: removeRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          managed: [],
+          legacy: [],
+          extensions: { managed: [], legacy: ["fig", "drawio"] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  assert.equal(rows().length, 2);
+  assert.equal(badges().length, 2);
+  assert.equal(
+    allElements(panel.elements.extensions).filter((node) => node.tagName === "BUTTON").length,
+    0
+  );
+  assert.equal(panel.elements["extensions-count"].textContent, "2");
+  assert.equal(panel.timers.size, 0);
 });

@@ -14,6 +14,11 @@
     projectsCount: document.getElementById("projects-count"),
     allowed: document.getElementById("allowed"),
     chooseFolder: document.getElementById("choose-folder"),
+    extensionForm: document.getElementById("extension-form"),
+    extensionInput: document.getElementById("extension-input"),
+    addExtension: document.getElementById("add-extension"),
+    extensions: document.getElementById("extensions"),
+    extensionsCount: document.getElementById("extensions-count"),
   };
 
   const pending = new Map();
@@ -23,13 +28,40 @@
   let chooseBusy = false;
   let busyProjectId = null;
   let busyFolder = null;
+  let busyExtension = null;
+  let addingExtension = false;
   let statusMessage = null;
   let projects = [];
   let projectsState = "loading";
   let projectsError = "";
   let allowed = { managed: [], legacy: [] };
+  let extensions = { managed: [], legacy: [] };
   let allowedError = "";
   let loadSeq = 0;
+
+  function isBusy() {
+    return (
+      loading ||
+      chooseBusy ||
+      busyProjectId !== null ||
+      busyFolder !== null ||
+      busyExtension !== null ||
+      addingExtension
+    );
+  }
+
+  function applyAllowedData(data) {
+    allowed = {
+      managed: Array.isArray(data?.managed) ? data.managed : [],
+      legacy: Array.isArray(data?.legacy) ? data.legacy : [],
+    };
+    const ext = data && typeof data.extensions === "object" && data.extensions ? data.extensions : {};
+    extensions = {
+      managed: Array.isArray(ext.managed) ? ext.managed : [],
+      legacy: Array.isArray(ext.legacy) ? ext.legacy : [],
+    };
+    allowedError = "";
+  }
 
   function post(message) {
     host.postMessage({ channel: CHANNEL, v: VERSION, ...message }, "*");
@@ -198,7 +230,7 @@
       const input = document.createElement("input");
       input.type = "checkbox";
       input.checked = checked;
-      input.disabled = loading || chooseBusy || busyProjectId !== null || Boolean(legacy);
+      input.disabled = isBusy() || Boolean(legacy);
       input.addEventListener("change", () => {
         toggleProject(project, input.checked);
       });
@@ -254,7 +286,8 @@
       } else {
         const remove = element("button", "btn danger", "Remove");
         remove.type = "button";
-        remove.disabled = loading || chooseBusy || busyProjectId !== null || busyFolder !== null;
+        remove.setAttribute("aria-label", `Remove ${projectNameForFolder(entry)}`);
+        remove.disabled = isBusy();
         remove.addEventListener("click", () => removeFolder(entry));
         actions.append(remove);
       }
@@ -276,23 +309,71 @@
     }
   }
 
+  function renderExtensions() {
+    els.extensions.replaceChildren();
+    const managed = extensions.managed;
+    const legacy = extensions.legacy.filter((extension) => !managed.includes(extension));
+    const total = managed.length + legacy.length;
+    els.extensionsCount.textContent = total ? String(total) : "";
+
+    if (allowedError) {
+      els.extensions.append(element("p", "error-text", allowedError));
+      return;
+    }
+    if (total === 0) {
+      els.extensions.append(element("p", "empty", "No custom file extensions yet."));
+      return;
+    }
+
+    for (const extension of managed) {
+      const busy = busyExtension === extension;
+      const row = element("div", "row");
+      const text = element("span", "row-text");
+      text.append(element("span", "ext-name", `.${extension}`));
+      row.append(text);
+
+      const actions = element("span", "row-actions");
+      if (busy) {
+        actions.append(element("span", "badge busy", "Removing…"));
+      } else {
+        const remove = element("button", "btn danger", "Remove");
+        remove.type = "button";
+        remove.setAttribute("aria-label", `Remove .${extension}`);
+        remove.disabled = isBusy();
+        remove.addEventListener("click", () => removeExtension(extension));
+        actions.append(remove);
+      }
+      row.append(actions);
+      els.extensions.append(row);
+    }
+
+    for (const extension of legacy) {
+      const row = element("div", "row");
+      const text = element("span", "row-text");
+      text.append(element("span", "ext-name", `.${extension}`));
+      row.append(text);
+      const actions = element("span", "row-actions");
+      actions.append(element("span", "badge", "Settings"));
+      row.append(actions);
+      els.extensions.append(row);
+    }
+  }
+
   function render() {
     renderStatus();
     renderProjects();
     renderAllowed();
-    const busy = loading || chooseBusy || busyFolder !== null || busyProjectId !== null;
+    renderExtensions();
+    const busy = isBusy();
     els.refresh.disabled = !initialized || busy;
     els.chooseFolder.disabled = !initialized || busy;
     els.chooseFolder.textContent = chooseBusy ? "Waiting for chooser…" : "Choose Folder…";
+    els.extensionInput.disabled = !initialized || busy;
+    els.addExtension.disabled = !initialized || busy;
   }
 
   async function loadAllowedOnly() {
-    const data = await service("/allowed");
-    allowed = {
-      managed: Array.isArray(data.managed) ? data.managed : [],
-      legacy: Array.isArray(data.legacy) ? data.legacy : [],
-    };
-    allowedError = "";
+    applyAllowedData(await service("/allowed"));
   }
 
   async function refreshAll() {
@@ -320,11 +401,7 @@
     }
 
     if (allowedResult.status === "fulfilled") {
-      allowed = {
-        managed: Array.isArray(allowedResult.value.managed) ? allowedResult.value.managed : [],
-        legacy: Array.isArray(allowedResult.value.legacy) ? allowedResult.value.legacy : [],
-      };
-      allowedError = "";
+      applyAllowedData(allowedResult.value);
     } else {
       allowedError = errorMessage(allowedResult.reason);
     }
@@ -334,7 +411,7 @@
   }
 
   async function toggleProject(project, add) {
-    if (loading || chooseBusy || busyProjectId !== null || busyFolder !== null) return;
+    if (isBusy()) return;
     busyProjectId = project.id;
     setStatus("info", add ? `Allowing ${project.name}…` : `Removing ${project.name}…`);
     render();
@@ -347,11 +424,7 @@
           name: project.name,
         },
       });
-      allowed = {
-        managed: Array.isArray(data.managed) ? data.managed : [],
-        legacy: Array.isArray(data.legacy) ? data.legacy : [],
-      };
-      allowedError = "";
+      applyAllowedData(data);
       setStatus(
         "success",
         add ? `${project.name} is now allowed.` : `${project.name} was removed from allowed folders.`
@@ -365,7 +438,7 @@
   }
 
   async function removeFolder(entry) {
-    if (loading || chooseBusy || busyProjectId !== null || busyFolder !== null) return;
+    if (isBusy()) return;
     busyFolder = entry.directory;
     setStatus("info", `Removing ${projectNameForFolder(entry)}…`);
     render();
@@ -374,11 +447,7 @@
         method: "POST",
         body: { directory: entry.directory, projectId: entry.projectId },
       });
-      allowed = {
-        managed: Array.isArray(data.managed) ? data.managed : [],
-        legacy: Array.isArray(data.legacy) ? data.legacy : [],
-      };
-      allowedError = "";
+      applyAllowedData(data);
       setStatus("success", `${projectNameForFolder(entry)} was removed from allowed folders.`);
     } catch (error) {
       setStatus("error", errorMessage(error));
@@ -388,12 +457,65 @@
     }
   }
 
+  async function addExtensions() {
+    if (isBusy()) return;
+    const raw = els.extensionInput.value.trim();
+    if (!raw) {
+      setStatus("error", "Enter a file extension, for example: fig.");
+      return;
+    }
+    addingExtension = true;
+    setStatus("info", "Saving custom file extensions…");
+    render();
+    try {
+      const before = extensions.managed;
+      const data = await service("/extensions/add", {
+        method: "POST",
+        body: { extensions: raw },
+      });
+      applyAllowedData(data);
+      const added = extensions.managed.filter((extension) => !before.includes(extension));
+      els.extensionInput.value = "";
+      setStatus(
+        "success",
+        added.length
+          ? `${added.map((extension) => `.${extension}`).join(", ")} added to custom file extensions.`
+          : "Those file extensions are already allowed."
+      );
+    } catch (error) {
+      setStatus("error", errorMessage(error));
+    } finally {
+      addingExtension = false;
+      render();
+    }
+  }
+
+  async function removeExtension(extension) {
+    if (isBusy()) return;
+    busyExtension = extension;
+    setStatus("info", `Removing .${extension}…`);
+    render();
+    try {
+      const data = await service("/extensions/remove", {
+        method: "POST",
+        body: { extension },
+      });
+      applyAllowedData(data);
+      setStatus("success", `.${extension} was removed from custom file extensions.`);
+    } catch (error) {
+      setStatus("error", errorMessage(error));
+    } finally {
+      busyExtension = null;
+      render();
+    }
+  }
+
   function delay(ms) {
     return new Promise((resolve) => window.setTimeout(resolve, ms));
   }
 
   async function chooseFolder() {
-    if (loading || chooseBusy || busyProjectId !== null || busyFolder !== null) return;
+    if (isBusy()) return;
     chooseBusy = true;
     setStatus("info", "Choose a folder in the dialog on the Mac hosting OpenChamber…");
     render();
@@ -472,6 +594,10 @@
 
   els.refresh.addEventListener("click", () => refreshAll());
   els.chooseFolder.addEventListener("click", () => chooseFolder());
+  els.extensionForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    addExtensions();
+  });
 
   render();
   post({ type: "hello" });

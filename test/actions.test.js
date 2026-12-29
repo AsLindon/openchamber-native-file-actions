@@ -15,8 +15,8 @@ async function fixture(t) {
     tmp,
     directory,
     allowed,
-    run: (file, action = "open-default", allowedProjects = [allowed]) =>
-      plan({ directory, path: file, action }, { allowedProjects }),
+    run: (file, action = "open-default", allowedProjects = [allowed], customExtensions = []) =>
+      plan({ directory, path: file, action }, { allowedProjects, customExtensions }),
   };
 }
 
@@ -28,6 +28,80 @@ test("parses colon and newline separated project folders with ~ expansion", () =
   ]);
   assert.deepEqual(parseProjectList("relative/path:: /four "), ["/four"]);
   assert.deepEqual(parseProjectList(undefined), []);
+});
+
+test("opens configured custom extensions for regular files only", async (t) => {
+  const { directory, allowed, run } = await fixture(t);
+  for (const name of ["design.fig", "Sketch.FIG", "board.drawio"]) {
+    const file = path.join(directory, name);
+    await fs.writeFile(file, "");
+    await assert.rejects(run(name), /not opened by default/);
+    const result = await run(name, "open-default", [allowed], [".FIG", "drawio"]);
+    assert.equal(result.category, "open");
+    assert.deepEqual(result.args, [await fs.realpath(file)]);
+  }
+
+  // Custom extensions do not change Import with Default App.
+  await assert.rejects(
+    run("design.fig", "import-default", [allowed], ["fig"]),
+    /Only calendar, contact and email/
+  );
+
+  // Explicitly allowing svg/xml opens them; without it they stay reveal-only.
+  for (const name of ["diagram.svg", "feed.xml"]) {
+    const file = path.join(directory, name);
+    await fs.writeFile(file, "");
+    await assert.rejects(run(name), /not opened by default/);
+    const result = await run(name, "open-default", [allowed], ["svg", "xml"]);
+    assert.equal(result.category, "open");
+    assert.deepEqual(result.args, [await fs.realpath(file)]);
+  }
+
+  // Files without an extension stay closed even if odd entries are supplied.
+  const bare = path.join(directory, "Makefile");
+  await fs.writeFile(bare, "");
+  await assert.rejects(run("Makefile", "open-default", [allowed], ["", "makefile."]), /not opened by default/);
+});
+
+test("custom extensions cannot bypass safety rules", async (t) => {
+  const { directory, allowed, run } = await fixture(t);
+
+  // Executable files stay blocked even with a custom extension.
+  await fs.writeFile(path.join(directory, "script.fig"), "", { mode: 0o755 });
+  await assert.rejects(
+    run("script.fig", "open-default", [allowed], ["fig"]),
+    /non-executable/
+  );
+
+  // App bundle, installer, launch-capable and import extensions are filtered out of custom lists.
+  for (const [name, custom] of [
+    ["installer.pkg", ["pkg"]],
+    ["tool.workflow", ["workflow"]],
+    ["archive.jar", ["jar"]],
+    ["run.command", ["command"]],
+    ["session.terminal", ["terminal"]],
+    ["profile.mobileconfig", ["mobileconfig"]],
+    ["installer.dmg", ["dmg"]],
+    ["shortcut.webloc", ["webloc"]],
+    ["event.ics", ["ics"]],
+    ["mail.eml", ["eml"]],
+  ]) {
+    await fs.writeFile(path.join(directory, name), "");
+    await assert.rejects(
+      run(name, "open-default", [allowed], custom),
+      /not opened by default|Use Import with Default App/
+    );
+  }
+
+  // App bundles and disguised bundles remain blocked.
+  await fs.mkdir(path.join(directory, "Demo.app"));
+  await assert.rejects(run("Demo.app", "open-default", [allowed], ["app"]), /app bundles/);
+
+  // Custom extensions do not relax the allowed folder list.
+  await assert.rejects(
+    run("design.fig", "open-default", [], ["fig"]),
+    /No allowed project folders are set/
+  );
 });
 
 test("opens document and media paths as single arguments", async (t) => {

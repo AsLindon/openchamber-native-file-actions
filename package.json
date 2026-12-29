@@ -1,6 +1,6 @@
 {
   "name": "openchamber-native-file-actions",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -63,6 +63,17 @@
               "description": "Prefer the Native File Actions panel for picking projects or folders. Extra manual folder paths, separated by colons (:), are still accepted here. For example: /Users/you/Projects:/Volumes/Work."
             }
           ]
+        },
+        {
+          "title": "Custom file extensions",
+          "fields": [
+            {
+              "id": "custom-extensions",
+              "type": "text",
+              "label": "Additional file extensions (optional)",
+              "description": "Prefer the Native File Actions panel for managing custom file extensions. Extra extensions, separated by commas or spaces, are still accepted here. They let Open in Default App open regular non-executable files (for example: fig, sketch, drawio). Malformed, built-in or blocked extensions are ignored."
+            }
+          ]
         }
       ],
       "service": {
@@ -77,7 +88,7 @@
       }
     }
   },
-  "description": "Open project files in their default macOS app, import calendar/contact/mail files, reveal files in Finder, and pick allowed project folders from a sidebar panel.",
+  "description": "Open project files (including custom file extensions) in their default macOS app, import calendar/contact/mail files, reveal files in Finder, and pick allowed project folders from a sidebar panel.",
   "license": "MIT",
   "scripts": {
     "test": "node --check panel/main.js && node --test",

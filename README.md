@@ -27,17 +27,25 @@ Allowed entries are saved immediately to `<OPENCHAMBER_SERVICE_DATA_DIR>/allowed
 
 The optional **Settings → Extensions → Native File Actions → Additional folder paths** text field is still accepted for manual paths separated by colons (`:`). Those entries appear read-only in the panel with a **Settings** badge; edit or remove them in Settings.
 
+## Custom file extensions
+
+**Open in Default App** opens built-in document, image, media and archive formats. To open another format, add its extension in the **Custom file extensions** card of the sidebar panel: type one or more extensions separated by commas or spaces (`fig, .sketch`), select **Add**, and remove custom entries with **Remove**. Extensions are case-insensitive, saved in lowercase without the leading dot, and stored in `allowed-projects.json` alongside allowed folders, with the same `allowed-projects.json.bak` backup and corruption recovery. Folder edits and extension edits do not overwrite each other.
+
+Custom extensions apply only to **Open in Default App** on regular, non-executable files inside allowed project folders. Executable files, app bundles and installers stay blocked, as do formats that run code or trigger system actions when opened (`jar`, `terminal`, `command`, `action`, `dmg`, `mobileconfig`, `inetloc`, `webloc` and similar); use **Reveal in Finder** for those. Calendar, contact and mail formats still require **Import with Default App**. Adding `svg` or `xml` explicitly lets **Open in Default App** open those formats; without that entry they remain reveal-only. **Import with Default App** and **Reveal in Finder** ignore custom extensions.
+
+The optional **Settings → Extensions → Native File Actions → Additional file extensions** text field accepts the same extensions separated by commas or spaces. Those entries appear read-only in the panel with a **Settings** badge; edit or remove them in Settings. Entries that are malformed, already built in or blocked are ignored and do not appear in the panel.
+
 ## Actions in the Files menu
 
 The app shows all three actions on project files. An action that does not fit the selected file returns a short explanation instead of opening anything.
 
 | Action | What it does |
 | --- | --- |
-| **Open in Default App** | Opens documents, images, RAW photos, audio, video and e-books with their macOS default app. Plain folders, including folders with dots in their names, open in Finder. Document packages (`.numbers`, `.pages`, `.key`) open in their document apps. |
+| **Open in Default App** | Opens documents, images, RAW photos, audio, video, e-books and any custom extensions you add with their macOS default app. Plain folders, including folders with dots in their names, open in Finder. Document packages (`.numbers`, `.pages`, `.key`) open in their document apps. |
 | **Import with Default App** | Imports `.ics`, `.ifb`, `.vcf`, `.vcard`, `.eml` and `.msg` with their default app. Calendar, Contacts or Mail may ask before adding an entry. Use this instead of Open, which refuses these files rather than triggering an import by surprise. |
 | **Reveal in Finder** | Selects any file or folder inside an allowed project in Finder, including executable files, `.app` bundles, SVG and XML files. |
 
-SVG and XML are excluded from **Open in Default App** because they can carry active content; use **Reveal in Finder** for those formats. Executable files and app bundles are never launched.
+SVG and XML are excluded from **Open in Default App** unless you add `svg` or `xml` to custom file extensions, because they can carry active content; add them only for files you trust. Executable files, app bundles and launch-capable formats such as `.jar`, `.terminal`, `.command`, `.dmg` and `.mobileconfig` are never launched through **Open in Default App** and cannot be added as custom extensions.
 
 ## Trust, permissions and audit log
 
@@ -59,12 +67,12 @@ If `allowed-projects.json` is corrupt, the service restores `allowed-projects.js
 - **The folder chooser does not appear, or appears behind other windows**: the dialog opens on the Mac that hosts OpenChamber, not necessarily the computer showing the browser. If OpenChamber runs headless or over SSH on a Mac without an active desktop, use the manual folder paths in Settings instead.
 - **The panel says the chooser is still open**: the chooser can stay open for up to 5 minutes of polling. Finish or cancel it on the host Mac; the selection is saved when the dialog closes. Press **Refresh** afterward if the panel is still waiting.
 - **A file opens in the wrong app or not at all**: **Open in Default App** uses the macOS default application for that file type; change the default in Finder's Get Info window, or use **Reveal in Finder** and open it manually.
-- **A file is refused with a type or permission error**: executable files, `.app` bundles, SVG and XML are reveal-only. Calendar, contact and mail files need **Import with Default App**.
-- **Reset the allowlist or audit log**: use **Remove** in the panel for individual folders. To reset manually, quit OpenChamber first, then delete `allowed-projects.json`, `allowed-projects.json.bak` and, if desired, `audit.jsonl*` from the service data directory shown above. The next start begins with no allowed folders.
+- **A file is refused with a type or permission error**: executable files, `.app` bundles and import formats cannot be opened with custom extensions. For another supported document type, add its extension in the **Custom file extensions** card or the Settings field; calendar, contact and mail files need **Import with Default App**. Without a custom entry, SVG and XML are reveal-only.
+- **Reset the allowlist or audit log**: use **Remove** in the panel for individual folders and custom extensions. To reset manually, quit OpenChamber first, then delete `allowed-projects.json`, `allowed-projects.json.bak` and, if desired, `audit.jsonl*` from the service data directory shown above. The next start begins with no allowed folders and no custom extensions.
 
 ## Development
 
-Use Node.js 24.14 or later (declared in `package.json` `engines`) and zip. Run `npm test` for panel syntax checks, unit tests, HTTP service tests, folder-chooser job tests, background-action transport tests and artifact consistency tests (real panel HTML IDs, manifest action IDs and ZIP contents). The service tests use fake runners and fake choosers and never launch applications or dialogs. `npm run pack` builds the release ZIP. For a manual smoke test, reveal a test calendar file, open a PDF, tick a project in the panel and choose a folder with the native dialog.
+Use Node.js 24.14 or later (declared in `package.json` `engines`) and zip. Run `npm test` for panel syntax checks, unit tests, custom-extension planning and validation tests, HTTP service tests, folder-chooser job tests, background-action transport tests and artifact consistency tests (real panel HTML IDs, manifest action IDs and ZIP contents). The service tests use fake runners and fake choosers and never launch applications or dialogs. `npm run pack` builds the release ZIP. For a manual smoke test, reveal a test calendar file, open a PDF, tick a project in the panel and choose a folder with the native dialog.
 
 GitHub Actions runs the test suite on Ubuntu and macOS, then builds the ZIP on Ubuntu. Workflow actions are pinned to full commit SHAs and kept current by Dependabot. Push a tag matching the package version (for example `v0.3.1`) to create a draft GitHub release, or start the workflow manually with `draft` checked on `main`. Re-running a release updates the ZIP asset on the existing release. Review the ZIP before publishing.
 

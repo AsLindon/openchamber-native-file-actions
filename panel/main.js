@@ -16,6 +16,7 @@
     chooseFolder: document.getElementById("choose-folder"),
     extensionForm: document.getElementById("extension-form"),
     extensionInput: document.getElementById("extension-input"),
+    extensionFeedback: document.getElementById("extension-feedback"),
     addExtension: document.getElementById("add-extension"),
     extensions: document.getElementById("extensions"),
     extensionsCount: document.getElementById("extensions-count"),
@@ -31,6 +32,7 @@
   let busyExtension = null;
   let addingExtension = false;
   let statusMessage = null;
+  let extensionFeedbackMessage = null;
   let projects = [];
   let projectsState = "loading";
   let projectsError = "";
@@ -192,6 +194,27 @@
     els.status.hidden = false;
     els.status.className = `status ${statusMessage.kind}`;
     els.status.textContent = statusMessage.text;
+  }
+
+  // The shared status banner sits at the top of the panel, out of view when
+  // the custom-extensions card is scrolled into sight; mirror extension
+  // feedback next to the form so adding a built-in type is not a silent no-op.
+  function renderExtensionFeedback() {
+    if (!els.extensionFeedback) return;
+    if (!extensionFeedbackMessage) {
+      els.extensionFeedback.hidden = true;
+      els.extensionFeedback.textContent = "";
+      els.extensionFeedback.className = "extension-feedback";
+      return;
+    }
+    els.extensionFeedback.hidden = false;
+    els.extensionFeedback.className = `status extension-feedback ${extensionFeedbackMessage.kind}`;
+    els.extensionFeedback.textContent = extensionFeedbackMessage.text;
+  }
+
+  function setExtensionFeedback(kind, text) {
+    extensionFeedbackMessage = { kind, text };
+    renderExtensionFeedback();
   }
 
   function element(tag, className, text) {
@@ -361,6 +384,7 @@
 
   function render() {
     renderStatus();
+    renderExtensionFeedback();
     renderProjects();
     renderAllowed();
     renderExtensions();
@@ -462,10 +486,12 @@
     const raw = els.extensionInput.value.trim();
     if (!raw) {
       setStatus("error", "Enter a file extension, for example: fig.");
+      setExtensionFeedback("error", "Enter a file extension, for example: fig.");
       return;
     }
     addingExtension = true;
     setStatus("info", "Saving custom file extensions…");
+    setExtensionFeedback("info", "Saving custom file extensions…");
     render();
     try {
       const before = extensions.managed;
@@ -476,14 +502,14 @@
       applyAllowedData(data);
       const added = extensions.managed.filter((extension) => !before.includes(extension));
       els.extensionInput.value = "";
-      setStatus(
-        "success",
-        added.length
-          ? `${added.map((extension) => `.${extension}`).join(", ")} added to custom file extensions.`
-          : "Those file extensions are already allowed."
-      );
+      const message = added.length
+        ? `${added.map((extension) => `.${extension}`).join(", ")} added to custom file extensions.`
+        : "Those file extensions are already allowed.";
+      setStatus("success", message);
+      setExtensionFeedback("success", message);
     } catch (error) {
       setStatus("error", errorMessage(error));
+      setExtensionFeedback("error", errorMessage(error));
     } finally {
       addingExtension = false;
       render();
@@ -494,6 +520,7 @@
     if (isBusy()) return;
     busyExtension = extension;
     setStatus("info", `Removing .${extension}…`);
+    setExtensionFeedback("info", `Removing .${extension}…`);
     render();
     try {
       const data = await service("/extensions/remove", {
@@ -502,8 +529,10 @@
       });
       applyAllowedData(data);
       setStatus("success", `.${extension} was removed from custom file extensions.`);
+      setExtensionFeedback("success", `.${extension} was removed from custom file extensions.`);
     } catch (error) {
       setStatus("error", errorMessage(error));
+      setExtensionFeedback("error", errorMessage(error));
     } finally {
       busyExtension = null;
       render();

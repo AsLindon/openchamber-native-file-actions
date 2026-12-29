@@ -201,6 +201,7 @@
     }
     .text-input:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
     .text-input:disabled { opacity: 0.55; }
+    .extension-feedback { margin-top: 8px; }
     .ext-name {
       font-family: var(--mono);
       font-size: 12px;
@@ -266,6 +267,7 @@
         <input id="extension-input" class="text-input" type="text" placeholder="fig, sketch, drawio" autocomplete="off" spellcheck="false" disabled>
         <button id="add-extension" class="btn primary" type="submit" disabled>Add</button>
       </form>
+      <p id="extension-feedback" class="extension-feedback" role="status" aria-live="polite" hidden></p>
       <div id="extensions" class="list">
         <p class="loading">Connecting to OpenChamber…</p>
       </div>

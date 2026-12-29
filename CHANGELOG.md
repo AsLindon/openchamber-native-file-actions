@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-29
+
+### Fixed
+
+- Adding or removing a custom file extension now shows its saving, success and error feedback directly under the **Custom file extensions** form in the panel, instead of only in the status banner at the top. Rejections such as `.doc is already opened by default` (built-in types cannot be added again) are no longer a silent no-op when the extensions card is scrolled into view.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

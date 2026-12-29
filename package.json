@@ -1,0 +1,49 @@
+{
+  "name": "openchamber-native-file-actions",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.12.1"
+    },
+    "id": "native-file-actions",
+    "name": "Native File Actions",
+    "icon": "folder-open",
+    "contributes": {
+      "background": {
+        "entry": "background/index.html"
+      },
+      "actions": [
+        {
+          "id": "open-default",
+          "label": "Open in Default App",
+          "where": "file",
+          "mode": "background"
+        },
+        {
+          "id": "reveal-finder",
+          "label": "Reveal in Finder",
+          "where": "file",
+          "mode": "background"
+        }
+      ],
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "permissions": {
+          "exec": [
+            "open"
+          ]
+        }
+      }
+    }
+  },
+  "description": "Open project files in their default macOS app or reveal them in Finder from OpenChamber Web.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test",
+    "pack": "zip -X -q native-file-actions.zip package.json background/index.html background/main.js service/main.js README.md LICENSE"
+  }
+}

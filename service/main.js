@@ -11,19 +11,40 @@ const launch = promisify(execFile);
 
 export const OPEN_TIMEOUT_MS = 15_000;
 export const MAX_REQUEST_BYTES = 16_000;
+export const MAX_AUDIT_LOG_BYTES = 1_000_000;
 export const SETTINGS_KEY = "allowed-projects";
+export const ACTIONS = new Set(["open-default", "import-default", "reveal-finder"]);
 
 const SERVICE_HOST_PATH = "/service/call";
 const SETTINGS_TIMEOUT_MS = 5_000;
 const CHOOSE_FOLDER_TIMEOUT_MS = 5 * 60_000;
 const JOB_TTL_MS = 10 * 60_000;
-const ACTIONS = new Set(["open-default", "import-default", "reveal-finder"]);
+const MAX_PENDING_AUDIT_WRITES = 256;
 
 // These files can add entries to Calendar, Contacts or Mail rather than simply previewing them.
 const IMPORT_EXTENSIONS = new Set(["ics", "ifb", "vcf", "vcard", "eml", "msg"]);
 
 // Document packages are directories on macOS, but LaunchServices opens them as documents.
 const BUNDLE_EXTENSIONS = new Set(["numbers", "pages", "key"]);
+
+// Packages that can run code or load plugins are never opened, even when their folder is allowed.
+const BLOCKED_BUNDLE_EXTENSIONS = new Set([
+  "app",
+  "appex",
+  "bundle",
+  "framework",
+  "kext",
+  "osax",
+  "pkg",
+  "plugin",
+  "prefpane",
+  "qlgenerator",
+  "saver",
+  "scptd",
+  "service",
+  "workflow",
+  "xpc",
+]);
 
 // Active formats such as SVG and XML are deliberately left out; Reveal in Finder still works.
 const OPENABLE_EXTENSIONS = new Set(
@@ -39,6 +60,15 @@ const OPENABLE_EXTENSIONS = new Set(
 function within(root, target) {
   const rel = path.relative(root, target);
   return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`));
+}
+
+async function isAppBundle(target, extension) {
+  if (BLOCKED_BUNDLE_EXTENSIONS.has(extension)) return true;
+  try {
+    return (await fs.stat(path.join(target, "Contents", "Info.plist"))).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function expandHome(value) {
@@ -140,9 +170,10 @@ export async function plan(body, { allowedProjects = [] } = {}) {
     if (BUNDLE_EXTENSIONS.has(ext)) {
       return { args: [target], target, category: "bundle" };
     }
-    if (path.extname(target)) {
-      throw new Error("Opening app bundles or packaged folders is blocked. Use Reveal in Finder.");
+    if (await isAppBundle(target, ext)) {
+      throw new Error("Opening app bundles is blocked. Use Reveal in Finder.");
     }
+    // Ordinary folders with dots in their names, such as "archive.2024", stay safe to open in Finder.
     return { args: ["-a", "Finder", target], target, category: "folder" };
   }
 
@@ -256,6 +287,17 @@ function normalizeStoredEntry(value) {
   return entry;
 }
 
+function parseStoredFolders(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || !Array.isArray(parsed.folders)) return null;
+  return parsed.folders.map(normalizeStoredEntry).filter(Boolean);
+}
+
 async function canonicalFolder(value) {
   if (typeof value !== "string" || !value.trim()) throw new Error("Invalid folder path.");
   const expanded = expandHome(value.trim());
@@ -311,23 +353,66 @@ export function createServer({
   readSettings = readHostSettings,
   chooseFolder = launchFolderChooser,
   auditLogPath = defaultAuditLogPath(),
+  auditMaxBytes = MAX_AUDIT_LOG_BYTES,
   configPath = defaultConfigPath(),
   platform = process.platform,
 } = {}) {
   let auditQueue = Promise.resolve();
+  let pendingAuditWrites = 0;
   let configQueue = Promise.resolve();
   const folderJobs = new Map();
   let activeFolderJob = null;
+  const configBackupPath = configPath ? `${configPath}.bak` : null;
+  const auditLimit =
+    Number.isFinite(auditMaxBytes) && auditMaxBytes > 0 ? auditMaxBytes : MAX_AUDIT_LOG_BYTES;
 
-  const audit = (entry) => {
+  const writeAuditEntry = async (entry) => {
+    await fs.mkdir(path.dirname(auditLogPath), { recursive: true, mode: 0o700 });
+    try {
+      const current = await fs.stat(auditLogPath);
+      if (current.size >= auditLimit) {
+        const rotated = `${auditLogPath}.1`;
+        await fs.rm(rotated, { force: true });
+        await fs.rename(auditLogPath, rotated);
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    await fs.appendFile(auditLogPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  };
+
+  const audit = (entry, { optional = false } = {}) => {
     if (!auditLogPath) return auditQueue;
+    // Keep a flood of unauthenticated requests from growing an unbounded queue in memory.
+    if (optional && pendingAuditWrites >= MAX_PENDING_AUDIT_WRITES) return auditQueue;
+    pendingAuditWrites += 1;
     auditQueue = auditQueue
-      .then(async () => {
-        await fs.mkdir(path.dirname(auditLogPath), { recursive: true, mode: 0o700 });
-        await fs.appendFile(auditLogPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-      })
-      .catch(() => {});
+      .then(() => writeAuditEntry(entry))
+      .catch(() => {})
+      .finally(() => {
+        pendingAuditWrites -= 1;
+      });
     return auditQueue;
+  };
+
+  const writeConfigFile = async (target, payload) => {
+    const dir = path.dirname(target);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmp, payload, { mode: 0o600 });
+      await fs.rename(tmp, target);
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  };
+
+  const writeConfigFolders = async (folders) => {
+    if (!configPath) throw new Error("Allowed project storage is unavailable.");
+    const payload = `${JSON.stringify({ version: 1, folders }, null, 2)}\n`;
+    await writeConfigFile(configPath, payload);
+    await writeConfigFile(configBackupPath, payload).catch(() => {});
   };
 
   const readConfigFolders = async () => {
@@ -339,32 +424,28 @@ export function createServer({
       if (error?.code === "ENOENT") return [];
       throw new Error("Could not read the allowed project folders file.");
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error("The allowed project folders file is unreadable.");
-    }
-    if (!parsed || !Array.isArray(parsed.folders)) {
-      throw new Error("The allowed project folders file is unreadable.");
-    }
-    return parsed.folders.map(normalizeStoredEntry).filter(Boolean);
-  };
+    const parsed = parseStoredFolders(raw);
+    if (parsed) return parsed;
 
-  const writeConfigFolders = async (folders) => {
-    if (!configPath) throw new Error("Allowed project storage is unavailable.");
-    const dir = path.dirname(configPath);
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = path.join(dir, `.allowed-projects.${process.pid}.${randomUUID()}.tmp`);
+    let backupRaw = null;
     try {
-      await fs.writeFile(tmp, `${JSON.stringify({ version: 1, folders }, null, 2)}\n`, {
-        mode: 0o600,
-      });
-      await fs.rename(tmp, configPath);
-    } catch (error) {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw error;
+      backupRaw = await fs.readFile(configBackupPath, "utf8");
+    } catch {
+      // A missing backup leaves only the corrupt main file to quarantine.
     }
+    const backup = backupRaw === null ? null : parseStoredFolders(backupRaw);
+    if (backup) {
+      const payload = `${JSON.stringify({ version: 1, folders: backup }, null, 2)}\n`;
+      await writeConfigFile(configPath, payload).catch(() => {});
+      return backup;
+    }
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      await fs.rename(configPath, `${configPath}.corrupt-${stamp}`);
+    } catch {
+      // If the file cannot be moved, a later save replaces it through the atomic rename.
+    }
+    return [];
   };
 
   const mutateFolders = (mutator) => {
@@ -561,7 +642,8 @@ export function createServer({
     const pathname = new URL(req.url || "/", "http://localhost").pathname;
 
     if (!authorized(req.headers.authorization, token)) {
-      await audit({ at: at(), action: "unauthorized", result: "unauthorized", remote });
+      // Answer immediately; logging must not slow down rejected requests.
+      void audit({ at: at(), action: "unauthorized", result: "unauthorized", remote }, { optional: true });
       return json(res, 401, { error: "Unauthorized" });
     }
     if (req.method === "GET" && pathname === "/health") {

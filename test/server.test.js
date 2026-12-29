@@ -82,6 +82,19 @@ async function readAudit(auditLogPath) {
   return raw.trim().split("\n").map((line) => JSON.parse(line));
 }
 
+async function waitForAudit(auditLogPath, count) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const entries = await readAudit(auditLogPath);
+      if (entries.length >= count) return entries;
+    } catch {
+      // The log is created by the queued background write.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("Audit log did not receive the expected entries.");
+}
+
 test("service health and routes require the bearer token", async (t) => {
   const auditDir = await fs.mkdtemp(path.join(os.tmpdir(), "actions-auth-"));
   t.after(() => fs.rm(auditDir, { recursive: true, force: true }));
@@ -111,10 +124,36 @@ test("service health and routes require the bearer token", async (t) => {
   });
   assert.equal(wrongRoute.status, 404);
 
-  const entries = await readAudit(auditLogPath);
+  const entries = await waitForAudit(auditLogPath, 3);
   assert.equal(entries.length, 3);
   assert.ok(entries.every((entry) => entry.action === "unauthorized" && entry.result === "unauthorized"));
   assert.ok(!(await fs.readFile(auditLogPath, "utf8")).includes(TOKEN));
+});
+
+test("rotates the audit log once it reaches the size limit", async (t) => {
+  const { directory, auditLogPath } = await fixture(t);
+  await fs.writeFile(path.join(directory, "note.pdf"), "");
+  const base = await startServer(t, {
+    auditLogPath,
+    auditMaxBytes: 300,
+    readSettings: async () => ({ [SETTINGS_KEY]: directory }),
+  });
+
+  for (let index = 0; index < 4; index += 1) {
+    const response = await postAction(base, {
+      action: "open-default",
+      directory,
+      path: "note.pdf",
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const current = await readAudit(auditLogPath);
+  const previous = await readAudit(`${auditLogPath}.1`);
+  assert.ok(current.length >= 1 && current.length < 4);
+  assert.ok(previous.length >= 1 && previous.length < 4);
+  assert.ok(current.some((entry) => entry.action === "open-default" && entry.result === "ok"));
+  assert.ok(previous.some((entry) => entry.action === "open-default" && entry.result === "ok"));
 });
 
 test("opens, imports and reveals files and writes an audit trail", async (t) => {
@@ -350,10 +389,12 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
   });
   const configStat = await fs.stat(configPath);
   assert.equal(configStat.mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), {
+  const expectedConfig = {
     version: 1,
     folders: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
-  });
+  };
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), expectedConfig);
+  assert.deepEqual(JSON.parse(await fs.readFile(`${configPath}.bak`, "utf8")), expectedConfig);
 
   const reopened = await startServer(t, { ...options, auditLogPath: null });
   const persisted = await getService(reopened, "/allowed");
@@ -388,6 +429,44 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
   const entries = await readAudit(auditLogPath);
   assert.ok(entries.some((entry) => entry.action === "allow-folder" && entry.result === "ok"));
   assert.ok(entries.some((entry) => entry.action === "remove-folder" && entry.result === "ok"));
+});
+
+test("recovers a corrupt allowed-project file from its backup or quarantines it", async (t) => {
+  const { tmp, directory, allowed } = await fixture(t);
+  const dataDir = path.join(tmp, "service-data");
+  const configPath = path.join(dataDir, "allowed-projects.json");
+  const backupPath = `${configPath}.bak`;
+  await fs.mkdir(dataDir, { recursive: true });
+  const validConfig = {
+    version: 1,
+    folders: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+  };
+  await fs.writeFile(backupPath, `${JSON.stringify(validConfig, null, 2)}\n`);
+  await fs.writeFile(configPath, "{ broken json");
+
+  const base = await startServer(t, { configPath, auditLogPath: null });
+  const recovered = await getService(base, "/allowed");
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), {
+    managed: [{ directory: allowed, projectId: "project-1", name: "Demo project" }],
+    legacy: [],
+  });
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), validConfig);
+
+  await fs.writeFile(configPath, "not json");
+  await fs.writeFile(backupPath, "also not json");
+  const empty = await getService(base, "/allowed");
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), { managed: [], legacy: [] });
+  const files = await fs.readdir(dataDir);
+  assert.ok(files.some((name) => name.startsWith("allowed-projects.json.corrupt-")));
+
+  const added = await postService(base, "/allowed/add", { directory });
+  assert.equal(added.status, 200);
+  assert.deepEqual(JSON.parse(await fs.readFile(configPath, "utf8")), {
+    version: 1,
+    folders: [{ directory: allowed, name: path.basename(allowed) }],
+  });
 });
 
 test("chooses folders asynchronously and persists the selection", async (t) => {

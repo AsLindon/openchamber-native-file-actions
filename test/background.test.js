@@ -73,7 +73,7 @@ test("sends a service request and completes the matching action", () => {
     path: "note.pdf",
   });
   assert.equal(timers.size, 1);
-  assert.equal([...timers.values()][0].delay, 18_000);
+  assert.equal([...timers.values()][0].delay, 25_000);
 
   send(
     envelope({

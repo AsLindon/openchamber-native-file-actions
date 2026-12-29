@@ -66,12 +66,27 @@ test("opens document packages but still blocks app bundles", async (t) => {
   }
 
   await fs.mkdir(path.join(directory, "Test.app"));
-  await assert.rejects(run("Test.app"), /app bundles or packaged folders/);
+  await assert.rejects(run("Test.app"), /app bundles/);
+
+  // A renamed app bundle is still blocked by its Contents/Info.plist marker.
+  const disguised = path.join(directory, "Tool.helper");
+  await fs.mkdir(path.join(disguised, "Contents"), { recursive: true });
+  await fs.writeFile(path.join(disguised, "Contents", "Info.plist"), "");
+  await assert.rejects(run("Tool.helper"), /app bundles/);
 
   await fs.mkdir(path.join(directory, "notes"));
   const folder = await run("notes");
   assert.equal(folder.category, "folder");
   assert.deepEqual(folder.args, ["-a", "Finder", await fs.realpath(path.join(directory, "notes"))]);
+
+  // Ordinary folders may contain dots; they open in Finder instead of being treated as bundles.
+  for (const name of ["my.project-backup", "release.v2.final", "Photo.Inbox"]) {
+    const dotted = path.join(directory, name);
+    await fs.mkdir(dotted);
+    const result = await run(name);
+    assert.equal(result.category, "folder");
+    assert.deepEqual(result.args, ["-a", "Finder", await fs.realpath(dotted)]);
+  }
 });
 
 test("blocks executable files, active content and invalid actions", async (t) => {

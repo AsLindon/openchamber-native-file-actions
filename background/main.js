@@ -2,7 +2,8 @@
 (() => {
   const channel = "openchamber.sdk";
   const version = 1;
-  const timeoutMs = 18_000;
+  // Leave headroom over the service's 15-second open timeout (plus local request overhead).
+  const timeoutMs = 25_000;
   const actions = new Set(["open-default", "import-default", "reveal-finder"]);
 
   const post = (message) => parent.postMessage({ channel, v: version, ...message }, "*");

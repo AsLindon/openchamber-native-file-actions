@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.3.1] - 2026-12-29
+
+### Fixed
+
+- **Open in Default App** no longer rejects ordinary folders whose names contain a dot (for example `release.v2.final`). Only known executable bundle types and folders containing `Contents/Info.plist` are blocked as app bundles.
+- A corrupt `allowed-projects.json` no longer leaves the panel and allowlist endpoints unusable. The service restores `allowed-projects.json.bak` when it is valid, or moves the corrupt file aside as `allowed-projects.json.corrupt-<timestamp>` and starts with an empty list (which allows nothing).
+
+### Changed
+
+- `audit.jsonl` rotates to `audit.jsonl.1` at 1 MB, keeping one previous log.
+- Unauthenticated requests receive an immediate `401`; their audit entry is queued without blocking the response, and unexpected floods stop queuing more entries instead of growing memory without bound.
+- Each successful save also writes `allowed-projects.json.bak`.
+- The background file action now waits 25 seconds before reporting a timeout, leaving headroom over the service's 15-second `/usr/bin/open` timeout so a slow launch is not reported as failed while the app is still starting.
+- The README documents troubleshooting, and the release workflow re-uploads the ZIP when a release already exists instead of failing.
+- GitHub Actions are pinned to full commit SHAs and updated by Dependabot.
+
+### Added
+
+- `SECURITY.md`, `CHANGELOG.md`, a sidebar panel screenshot, and a `node` engine requirement in `package.json`.
+- Tests that check the real `panel/index.html` IDs against `panel/main.js`, that the manifest action IDs match the service and background scripts, that `npm run pack` includes every runtime file, that the audit log rotates, and that a corrupt allowlist file recovers from backup or is quarantined.
+
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- **Native File Actions** sidebar panel for allowing registered OpenChamber projects or picking any folder with the native macOS chooser.
+- Persistent allowlist in `allowed-projects.json`, with manual Settings paths still supported and shown read-only in the panel.
+- Separate **Import with Default App** action for `.ics`, `.ifb`, `.vcf`, `.vcard`, `.eml` and `.msg` files.
+- JSONL audit log for valid-token actions and allowlist changes.
+- HTTP, folder-chooser job, panel and background test suites.
+
+### Changed
+
+- File actions require the project folder to be in the allowlist and reject paths or symlinks that leave the project.
+- Executable files, `.app` bundles, `.svg` and `.xml` are reveal-only; macOS document packages (`.numbers`, `.pages`, `.key`) open in their document apps.
+
+## [0.1.1] - 2026-12-29
+
+### Added
+
+- Initial OpenChamber extension with **Open in Default App** and **Reveal in Finder** background actions on macOS.
+- Loopback service with bearer-token authentication, extension manifest and release ZIP packaging.
+- Node 24-based GitHub Actions test matrix (Ubuntu and macOS) and manual draft releases from `main`.
+
+## [0.1.0] - 2026-12-29
+
+### Added
+
+- Initial repository setup and extension skeleton.

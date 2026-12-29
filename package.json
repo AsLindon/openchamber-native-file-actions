@@ -1,8 +1,19 @@
 {
   "name": "openchamber-native-file-actions",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24.14.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AsLindon/openchamber-native-file-actions.git"
+  },
+  "homepage": "https://github.com/AsLindon/openchamber-native-file-actions#readme",
+  "bugs": {
+    "url": "https://github.com/AsLindon/openchamber-native-file-actions/issues"
+  },
   "openchamber": {
     "apiVersion": 1,
     "engines": {

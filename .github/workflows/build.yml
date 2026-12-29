@@ -20,10 +20,10 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '24'
       - run: npm test
@@ -31,14 +31,14 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '24'
       - run: npm run pack && unzip -t native-file-actions.zip
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: native-file-actions
           path: native-file-actions.zip
@@ -49,18 +49,23 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: native-file-actions
-      - run: |
+      - name: Create or refresh draft release
+        run: |
           tag="v$(jq -r .version package.json)"
           if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "$tag"; fi
-          gh release create "$tag" native-file-actions.zip --target "$GITHUB_SHA" --draft --title "$tag" --notes "Open project files in their default macOS app, import calendar/contact/mail files, or reveal files in Finder from OpenChamber Web 2.12.1+. Configure allowed project folders in Settings → Extensions first. Includes office, RAW, document package and media formats. Install native-file-actions.zip from Settings → Extensions on a trusted Mac host."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" native-file-actions.zip --clobber
+          else
+            gh release create "$tag" native-file-actions.zip --target "$GITHUB_SHA" --draft --title "$tag" --notes "Open project files in their default macOS app, import calendar/contact/mail files, or reveal files in Finder from OpenChamber Web 2.12.1+. Configure allowed project folders in the sidebar panel or Settings → Extensions first. Includes office, RAW, document package and media formats. Install native-file-actions.zip from Settings → Extensions on a trusted Mac host."
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

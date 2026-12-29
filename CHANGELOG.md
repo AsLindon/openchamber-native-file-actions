@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-12-29
+
+### Fixed
+
+- **Add** in the **Custom file extensions** card no longer relies on native form submission. OpenChamber serves panel frames with a `sandbox allow-scripts` CSP that omits `allow-forms`, so form submission was blocked before the `submit` event fired and adding any extension appeared to do nothing. The button now handles clicks directly and the input handles Enter, so any valid extension (for example `xdf`) is sent to the service.
+
 ## [0.4.1] - 2026-12-29
 
 ### Fixed

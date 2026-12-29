@@ -627,6 +627,15 @@
     event.preventDefault();
     addExtensions();
   });
+  // OpenChamber sandboxes panel frames with `sandbox allow-scripts` only, so
+  // native form submission is blocked and never fires `submit`. Handle the
+  // button click and Enter key directly instead of relying on the form.
+  els.addExtension.addEventListener("click", () => addExtensions());
+  els.extensionInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    addExtensions();
+  });
 
   render();
   post({ type: "hello" });

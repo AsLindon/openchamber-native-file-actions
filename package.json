@@ -1,6 +1,6 @@
 {
   "name": "openchamber-native-file-actions",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -23,10 +23,29 @@
           "mode": "background"
         },
         {
+          "id": "import-default",
+          "label": "Import with Default App",
+          "where": "file",
+          "mode": "background"
+        },
+        {
           "id": "reveal-finder",
           "label": "Reveal in Finder",
           "where": "file",
           "mode": "background"
+        }
+      ],
+      "settings": [
+        {
+          "title": "Allowed projects",
+          "fields": [
+            {
+              "id": "allowed-projects",
+              "type": "text",
+              "label": "Project folders",
+              "description": "Folder paths this extension may act in, separated by colons (:). For example: /Users/you/Projects:/Volumes/Work. Leave empty to refuse every action."
+            }
+          ]
         }
       ],
       "service": {
@@ -40,7 +59,7 @@
       }
     }
   },
-  "description": "Open project files in their default macOS app or reveal them in Finder from OpenChamber Web.",
+  "description": "Open project files in their default macOS app, import calendar/contact/mail files, or reveal files in Finder from OpenChamber Web.",
   "license": "MIT",
   "scripts": {
     "test": "node --test",

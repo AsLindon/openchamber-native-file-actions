@@ -14,7 +14,6 @@
     projectsCount: document.getElementById("projects-count"),
     allowed: document.getElementById("allowed"),
     chooseFolder: document.getElementById("choose-folder"),
-    extensionForm: document.getElementById("extension-form"),
     extensionInput: document.getElementById("extension-input"),
     extensionFeedback: document.getElementById("extension-feedback"),
     addExtension: document.getElementById("add-extension"),
@@ -34,6 +33,7 @@
   let statusMessage = null;
   let extensionFeedbackMessage = null;
   let projects = [];
+  let canonicalDirectories = new Map();
   let projectsState = "loading";
   let projectsError = "";
   let allowed = { managed: [], legacy: [] };
@@ -123,16 +123,22 @@
     return normalize(a) === normalize(b);
   }
 
+  // OpenChamber may report a project through a symlink or another alias, while
+  // the service stores the canonical realpath. Match against the resolved path.
+  function projectDirectory(project) {
+    return canonicalDirectories.get(project.id) || project.directory;
+  }
+
   function managedForProject(project) {
     return allowed.managed.find(
       (entry) =>
         (entry.projectId && entry.projectId === project.id) ||
-        samePath(entry.directory, project.directory)
+        samePath(entry.directory, projectDirectory(project))
     );
   }
 
   function legacyForProject(project) {
-    return allowed.legacy.find((directory) => samePath(directory, project.directory));
+    return allowed.legacy.find((directory) => samePath(directory, projectDirectory(project)));
   }
 
   function projectNameForFolder(entry) {
@@ -140,9 +146,9 @@
       projects.find(
         (project) =>
           (entry.projectId && project.id === entry.projectId) ||
-          samePath(project.directory, entry.directory)
+          samePath(projectDirectory(project), entry.directory)
       ) || null;
-    return entry.name || match?.name || entry.directory.split("/").filter(Boolean).pop() || entry.directory;
+    return match?.name || entry.name || entry.directory.split("/").filter(Boolean).pop() || entry.directory;
   }
 
   async function listProjects() {
@@ -419,9 +425,34 @@
       projects = projectsResult.value.projects;
       projectsState = projectsResult.value.state || "ready";
       projectsError = "";
+      canonicalDirectories = new Map(projects.map((project) => [project.id, project.directory]));
+      if (projects.length > 0) {
+        try {
+          const resolved = await service("/allowed/resolve", {
+            method: "POST",
+            body: { directories: projects.map((project) => project.directory) },
+          });
+          if (seq !== loadSeq) {
+            loading = false;
+            return;
+          }
+          const directories = Array.isArray(resolved?.directories) ? resolved.directories : [];
+          canonicalDirectories = new Map(
+            projects.map((project, index) => [
+              project.id,
+              typeof directories[index] === "string" && directories[index]
+                ? directories[index]
+                : project.directory,
+            ])
+          );
+        } catch {
+          // Keep the workspace paths; matching falls back to lexical comparison.
+        }
+      }
     } else {
       projectsError = errorMessage(projectsResult.reason);
       projectsState = "error";
+      canonicalDirectories = new Map();
     }
 
     if (allowedResult.status === "fulfilled") {
@@ -623,10 +654,6 @@
 
   els.refresh.addEventListener("click", () => refreshAll());
   els.chooseFolder.addEventListener("click", () => chooseFolder());
-  els.extensionForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    addExtensions();
-  });
   // OpenChamber sandboxes panel frames with `sandbox allow-scripts` only, so
   // native form submission is blocked and never fires `submit`. Handle the
   // button click and Enter key directly instead of relying on the form.

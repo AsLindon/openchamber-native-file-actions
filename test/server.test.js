@@ -450,6 +450,41 @@ test("manages allowed project folders through the panel endpoints", async (t) =>
   assert.ok(entries.some((entry) => entry.action === "remove-folder" && entry.result === "ok"));
 });
 
+test("resolves project directories for panel matching", async (t) => {
+  const { tmp, directory, allowed } = await fixture(t);
+  const link = path.join(tmp, "link");
+  await fs.symlink(directory, link);
+  const base = await startServer(t);
+
+  const resolved = await postService(base, "/allowed/resolve", {
+    directories: [directory, link, path.join(tmp, "missing"), "relative/path", 42],
+  });
+  assert.equal(resolved.status, 200);
+  assert.deepEqual(await resolved.json(), {
+    directories: [allowed, allowed, null, null, null],
+  });
+
+  const invalid = await postService(base, "/allowed/resolve", { directories: "nope" });
+  assert.equal(invalid.status, 400);
+  assert.match((await invalid.json()).error, /up to 500 project directories/);
+
+  const tooMany = await postService(base, "/allowed/resolve", {
+    directories: Array.from({ length: 501 }, () => "/"),
+  });
+  assert.equal(tooMany.status, 400);
+
+  const badJson = await fetch(`${base}/allowed/resolve`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: "{",
+  });
+  assert.equal(badJson.status, 400);
+  assert.deepEqual(await badJson.json(), { ok: false, error: "Invalid JSON request." });
+});
+
 test("manages custom file extensions and applies them to open-default", async (t) => {
   const { tmp, directory, allowed, auditLogPath } = await fixture(t);
   const configPath = path.join(tmp, "service-data", "allowed-projects.json");
@@ -514,8 +549,15 @@ test("manages custom file extensions and applies them to open-default", async (t
     [".pdf", /already opened by default/],
     ["ics", /Import with Default App/],
     ["pkg", /App bundles and installers/],
+    ["mpkg", /App bundles and installers/],
     ["jar", /run code or change system settings/],
     ["terminal", /run code or change system settings/],
+    ["html", /run code or change system settings/],
+    ["js", /run code or change system settings/],
+    ["scpt", /run code or change system settings/],
+    ["applescript", /run code or change system settings/],
+    ["sh", /run code or change system settings/],
+    ["iso", /run code or change system settings/],
   ]) {
     const bad = await postService(base, "/extensions/add", { extensions });
     assert.equal(bad.status, 400, `expected rejection for ${extensions}`);
@@ -540,7 +582,11 @@ test("manages custom file extensions and applies them to open-default", async (t
   // Hand-edited config entries for reserved, launch-capable or import formats are ignored.
   await fs.writeFile(
     configPath,
-    `${JSON.stringify({ version: 1, folders: [], extensions: ["fig", "pkg", "ics", "jar"] }, null, 2)}\n`
+    `${JSON.stringify(
+      { version: 1, folders: [], extensions: ["fig", "pkg", "ics", "jar", "html", "mpkg"] },
+      null,
+      2
+    )}\n`
   );
   const sanitized = await getService(base, "/allowed");
   assert.deepEqual((await sanitized.json()).extensions, { managed: ["fig"], legacy: [] });

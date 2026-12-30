@@ -79,6 +79,7 @@ function loadPanel() {
     "choose-folder",
     "extension-form",
     "extension-input",
+    "extension-feedback",
     "add-extension",
     "extensions",
     "extensions-count",
@@ -196,6 +197,26 @@ test("panel connects, lists projects, applies the theme and toggles a project", 
       id: allowedRequest.id,
       ok: true,
       payload: { status: 200, body: JSON.stringify({ managed: [], legacy: [] }) },
+    })
+  );
+  await tick();
+  await tick();
+
+  const resolveRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed/resolve"
+  );
+  assert.ok(resolveRequest);
+  assert.deepEqual(resolveRequest.payload, {
+    method: "POST",
+    path: "/allowed/resolve",
+    body: JSON.stringify({ directories: ["/tmp/demo"] }),
+  });
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: resolveRequest.id,
+      ok: true,
+      payload: { status: 200, body: JSON.stringify({ directories: ["/tmp/demo"] }) },
     })
   );
   await tick();
@@ -319,6 +340,20 @@ test("panel shows project permission errors and disabled legacy projects", async
   );
   await tick();
   await tick();
+  const resolve2 = panel2.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed/resolve"
+  );
+  assert.ok(resolve2);
+  panel2.sendHost(
+    envelope({
+      type: "result",
+      id: resolve2.id,
+      ok: true,
+      payload: { status: 200, body: JSON.stringify({ directories: ["/tmp/legacy"] }) },
+    })
+  );
+  await tick();
+  await tick();
 
   const legacyInput = allElements(panel2.elements.projects).find((node) => node.tagName === "INPUT");
   assert.equal(legacyInput.checked, true);
@@ -367,6 +402,7 @@ test("panel adds and removes custom file extensions and shows Settings entries",
     allElements(panel.elements.extensions).filter((node) => node.className === "row");
   assert.equal(rows().length, 2);
   assert.equal(panel.elements["extensions-count"].textContent, "2");
+  assert.equal(panel.elements["extension-feedback"].hidden, true);
   const legacyBadge = allElements(panel.elements.extensions).find(
     (node) => node.className === "badge" && node.textContent === "Settings"
   );
@@ -377,9 +413,7 @@ test("panel adds and removes custom file extensions and shows Settings entries",
   assert.equal(removeButtons.length, 1);
 
   panel.elements["extension-input"].value = ".SKETCH";
-  for (const handler of panel.elements["extension-form"].listeners.submit || []) {
-    handler({ preventDefault() {} });
-  }
+  panel.elements["add-extension"].click();
   await tick();
   const addRequest = panel.posted.find(
     (message) => message.type === "service-request" && message.payload.path === "/extensions/add"
@@ -387,6 +421,9 @@ test("panel adds and removes custom file extensions and shows Settings entries",
   assert.ok(addRequest);
   assert.deepEqual(JSON.parse(addRequest.payload.body), { extensions: ".SKETCH" });
   assert.equal(panel.elements["extension-input"].disabled, true);
+  assert.equal(panel.elements["add-extension"].disabled, true);
+  assert.equal(panel.elements["extension-feedback"].hidden, false);
+  assert.match(panel.elements["extension-feedback"].textContent, /Saving custom file extensions/);
 
   panel.sendHost(
     envelope({
@@ -411,6 +448,12 @@ test("panel adds and removes custom file extensions and shows Settings entries",
   assert.equal(panel.elements["extension-input"].value, "");
   assert.match(panel.elements.status.textContent, /\.sketch added/);
   assert.equal(panel.elements["extensions-count"].textContent, "3");
+  assert.equal(panel.elements["extension-feedback"].hidden, false);
+  assert.equal(
+    panel.elements["extension-feedback"].className,
+    "status extension-feedback success"
+  );
+  assert.match(panel.elements["extension-feedback"].textContent, /\.sketch added/);
 
   const remove = allElements(panel.elements.extensions).find(
     (node) => node.tagName === "BUTTON" && node.textContent === "Remove"
@@ -447,10 +490,10 @@ test("panel adds and removes custom file extensions and shows Settings entries",
   assert.equal(rows().length, 2);
   assert.match(panel.elements.status.textContent, /\.fig was removed/);
 
-  // Errors leave the typed value in place for correction.
+  // Errors leave the typed value in place for correction; Enter submits directly.
   panel.elements["extension-input"].value = "bad/ext";
-  for (const handler of panel.elements["extension-form"].listeners.submit || []) {
-    handler({ preventDefault() {} });
+  for (const handler of panel.elements["extension-input"].listeners.keydown || []) {
+    handler({ key: "Enter", preventDefault() {} });
   }
   await tick();
   const badRequest = panel.posted
@@ -458,6 +501,13 @@ test("panel adds and removes custom file extensions and shows Settings entries",
       (message) => message.type === "service-request" && message.payload.path === "/extensions/add"
     )
     .at(-1);
+  assert.deepEqual(JSON.parse(badRequest.payload.body), { extensions: "bad/ext" });
+  assert.equal(
+    panel.posted.filter(
+      (message) => message.type === "service-request" && message.payload.path === "/extensions/add"
+    ).length,
+    2
+  );
   panel.sendHost(
     envelope({
       type: "result",
@@ -472,7 +522,154 @@ test("panel adds and removes custom file extensions and shows Settings entries",
   await tick();
   await tick();
   assert.match(panel.elements.status.textContent, /Invalid file extension/);
+  assert.match(panel.elements["extension-feedback"].textContent, /Invalid file extension/);
+  assert.equal(
+    panel.elements["extension-feedback"].className,
+    "status extension-feedback error"
+  );
+  assert.equal(panel.elements["extension-feedback"].hidden, false);
   assert.equal(panel.elements["extension-input"].value, "bad/ext");
+  assert.equal(panel.timers.size, 0);
+});
+
+test("panel matches projects through resolved paths and shows current project names", async () => {
+  const panel = loadPanel();
+  panel.sendHost(envelope({ type: "ready", payload: { theme: {} } }));
+  const workspaceRequest = panel.posted.find((message) => message.type === "workspace-read");
+  const allowedRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed"
+  );
+
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: workspaceRequest.id,
+      ok: true,
+      payload: {
+        kind: "projects",
+        state: "ready",
+        projects: [
+          { id: "p1", name: "Demo Project", directory: "/tmp/link-demo" },
+          { id: "p2", name: "Legacy Project", directory: "/tmp/link-legacy" },
+        ],
+      },
+    })
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: allowedRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          managed: [{ directory: "/private/tmp/real-demo", name: "link-demo" }],
+          legacy: ["/private/tmp/real-legacy"],
+          extensions: { managed: [], legacy: [] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  const resolveRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed/resolve"
+  );
+  assert.ok(resolveRequest);
+  assert.deepEqual(JSON.parse(resolveRequest.payload.body), {
+    directories: ["/tmp/link-demo", "/tmp/link-legacy"],
+  });
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: resolveRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          directories: ["/private/tmp/real-demo", "/private/tmp/real-legacy"],
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+
+  const inputs = allElements(panel.elements.projects).filter((node) => node.tagName === "INPUT");
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[0].checked, true);
+  assert.equal(inputs[0].disabled, false);
+  assert.equal(inputs[1].checked, true);
+  assert.equal(inputs[1].disabled, true);
+
+  const allowedTitles = allElements(panel.elements.allowed)
+    .filter((node) => node.className === "row-title")
+    .map((node) => node.textContent);
+  assert.equal(allowedTitles[0], "Demo Project");
+  assert.ok(allowedTitles.includes("real-legacy"));
+  const badge = allElements(panel.elements.projects).find(
+    (node) => node.className === "badge" && node.textContent === "Settings"
+  );
+  assert.ok(badge);
+  assert.equal(panel.timers.size, 0);
+});
+
+test("panel falls back to workspace paths when resolving fails", async () => {
+  const panel = loadPanel();
+  panel.sendHost(envelope({ type: "ready", payload: { theme: {} } }));
+  const workspaceRequest = panel.posted.find((message) => message.type === "workspace-read");
+  const allowedRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed"
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: workspaceRequest.id,
+      ok: true,
+      payload: {
+        kind: "projects",
+        state: "ready",
+        projects: [{ id: "p1", name: "Demo", directory: "/tmp/demo" }],
+      },
+    })
+  );
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: allowedRequest.id,
+      ok: true,
+      payload: {
+        status: 200,
+        body: JSON.stringify({
+          managed: [{ directory: "/tmp/demo", name: "Demo" }],
+          legacy: [],
+          extensions: { managed: [], legacy: [] },
+        }),
+      },
+    })
+  );
+  await tick();
+  await tick();
+  const resolveRequest = panel.posted.find(
+    (message) => message.type === "service-request" && message.payload.path === "/allowed/resolve"
+  );
+  assert.ok(resolveRequest);
+  panel.sendHost(
+    envelope({
+      type: "result",
+      id: resolveRequest.id,
+      ok: false,
+      error: "The local service returned an invalid answer.",
+    })
+  );
+  await tick();
+  await tick();
+
+  const input = allElements(panel.elements.projects).find((node) => node.tagName === "INPUT");
+  assert.equal(input.checked, true);
+  assert.equal(panel.elements["choose-folder"].disabled, false);
+  assert.equal(panel.elements["refresh"].disabled, false);
   assert.equal(panel.timers.size, 0);
 });
 

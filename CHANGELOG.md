@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Custom extensions now block more installers, disk images, automation and script formats and active web content (`mpkg`, `iso`, `sparsebundle`, `sparseimage`, `img`, `scpt`, `applescript`, shell scripts, `html`, `js`, `xhtml` and similar). `svg` and `xml` stay explicit opt-ins. README and SECURITY.md now describe the blocked categories instead of implying that every active format is covered.
+- The panel resolves registered project directories through the new `POST /allowed/resolve` service endpoint before matching them against allowed folders, so projects registered through symlinks show the correct checked state. Allowed-folder rows prefer the current registered project name over the name saved when the folder was added.
+- Removed the unused extension form `submit` listener; the Add button click and Enter key handling are the only submitters.
+
+### Added
+
+- Real-browser smoke test that serves the actual panel under a `sandbox allow-scripts` CSP in headless Chromium and verifies Add-by-click, Add-by-Enter and visible error feedback.
+- Panel tests now include the `extension-feedback` element and cover resolved project paths and the lookup failure fallback.
+
 ## [0.4.2] - 2026-12-29
 
 ### Fixed

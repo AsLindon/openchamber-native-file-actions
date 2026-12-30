@@ -37,6 +37,7 @@ const BLOCKED_BUNDLE_EXTENSIONS = new Set([
   "bundle",
   "framework",
   "kext",
+  "mpkg",
   "osax",
   "pkg",
   "plugin",
@@ -49,20 +50,45 @@ const BLOCKED_BUNDLE_EXTENSIONS = new Set([
   "xpc",
 ]);
 
-// These formats run code, mount volumes or change system settings when opened,
-// so custom file extensions cannot enable them. Reveal in Finder still works.
+// These formats can run code, mount volumes, install software or load active
+// content when opened, so custom file extensions cannot enable them. SVG and
+// XML remain explicit opt-ins; Reveal in Finder still works for everything.
 const BLOCKED_CUSTOM_EXTENSIONS = new Set([
   "action",
+  "applescript",
+  "bash",
+  "cjs",
   "command",
+  "csh",
   "dmg",
+  "fish",
+  "htm",
+  "html",
+  "img",
   "inetloc",
+  "iso",
   "jar",
   "jnlp",
+  "js",
+  "ksh",
+  "mht",
+  "mhtml",
+  "mjs",
   "mobileconfig",
+  "scpt",
+  "sh",
+  "shtml",
+  "sparsebundle",
+  "sparseimage",
+  "swf",
+  "tcsh",
   "terminal",
   "tool",
   "url",
   "webloc",
+  "xht",
+  "xhtml",
+  "zsh",
 ]);
 
 // Active formats such as SVG and XML are deliberately left out; Reveal in Finder still works.
@@ -901,6 +927,37 @@ export function createServer({
           error: error?.message || "Could not remove the file extension.",
         });
       }
+    }
+
+    if (req.method === "POST" && pathname === "/allowed/resolve") {
+      const parsed = await readJsonBody(req);
+      if (parsed.error) return json(res, parsed.status, { ok: false, error: parsed.error });
+      const directories = parsed.body?.directories;
+      if (!Array.isArray(directories) || directories.length > 500) {
+        return json(res, 400, {
+          ok: false,
+          error: "Provide an array of up to 500 project directories.",
+        });
+      }
+      const resolved = await Promise.all(
+        directories.map(async (value) => {
+          if (
+            typeof value !== "string" ||
+            !path.isAbsolute(value) ||
+            value.includes("\0") ||
+            value.length > 4096
+          ) {
+            return null;
+          }
+          try {
+            const real = await fs.realpath(value);
+            return (await fs.stat(real)).isDirectory() ? real : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+      return json(res, 200, { directories: resolved });
     }
 
     if (req.method === "POST" && pathname === "/choose-folder/start") {

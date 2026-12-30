@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file. The format foll
 - Custom extensions now block more installers, disk images, automation and script formats and active web content (`mpkg`, `iso`, `sparsebundle`, `sparseimage`, `img`, `scpt`, `applescript`, shell scripts, `html`, `js`, `xhtml` and similar). `svg` and `xml` stay explicit opt-ins. README and SECURITY.md now describe the blocked categories instead of implying that every active format is covered.
 - The panel resolves registered project directories through the new `POST /allowed/resolve` service endpoint before matching them against allowed folders, so projects registered through symlinks show the correct checked state. Allowed-folder rows prefer the current registered project name over the name saved when the folder was added.
 - Removed the unused extension form `submit` listener; the Add button click and Enter key handling are the only submitters.
+- GitHub Actions now runs the test suite on Ubuntu only, skipping the macOS test job.
 
 ### Added
 
